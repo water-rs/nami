@@ -1,15 +1,17 @@
 //! An example of how to use Nami.
 
-use nami::{Signal, binding};
+use nami::{Binding, Signal, binding};
 
 fn main() {
-    let text = binding(String::from("hello world"));
+    // Demonstrates automatic type conversion with Into trait
+    let text: Binding<String> = binding("hello world"); // &str -> String
     println!("Text value: {}", text.snapshot());
 
-    let counter = binding(42.0_f64);
+    // Direct initialization
+    let counter: Binding<f64> = binding(42);
     println!("Counter: {}", counter.snapshot());
 
-    // Update values - set_from() accepts Into<T> for ergonomic usage
+    // Update values - set() also accepts Into<T> for ergonomic usage
     text.set_from("updated text"); // No .into() needed!
     counter.add_assign(8.0);
 
