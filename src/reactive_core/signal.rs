@@ -16,6 +16,7 @@ mod computed;
 pub use computed::*;
 
 use crate::{
+    Binding,
     map::{Map, map},
     watcher::Context,
 };
@@ -25,8 +26,8 @@ pub use nami_core::{Signal, SignalIdentity};
 /// A trait for converting a value into a computation.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be converted into a signal producing `{Output}`",
-    label = "expected a `{Output}` value, `Binding<{Output}>`, `Computed<{Output}>`, or `Signal<Output = {Output}>`",
-    note = "a plain `{Output}` value, `Binding<{Output}>`, `Computed<{Output}>`, or any `Signal<Output = {Output}>` satisfies this bound; if you hold a `&Binding<{Output}>`, pass `binding.clone()` instead"
+    label = "expected a `{Output}` value, `Binding<{Output}>`, `&Binding<{Output}>`, `Computed<{Output}>`, `&Computed<{Output}>`, or `Signal<Output = {Output}>`",
+    note = "a plain `{Output}` value, `Binding<{Output}>`, `&Binding<{Output}>`, `Computed<{Output}>`, `&Computed<{Output}>`, or any `Signal<Output = {Output}>` satisfies this bound"
 )]
 pub trait IntoSignal<Output> {
     /// The specific computation type that will be produced.
@@ -63,6 +64,32 @@ where
     /// Convert this computation into one that produces the desired output type.
     fn into_signal(self) -> Self::Signal {
         map(self, core::convert::Into::into)
+    }
+}
+
+/// Implementation of `IntoSignal` for a borrowed [`Binding`], cloning the handle into an owned signal.
+impl<T, Output> IntoSignal<Output> for &Binding<T>
+where
+    T: 'static + Clone,
+    Output: From<T> + 'static,
+{
+    type Signal = Map<Binding<T>, fn(T) -> Output, Output>;
+
+    fn into_signal(self) -> Self::Signal {
+        map(self.clone(), core::convert::Into::into)
+    }
+}
+
+/// Implementation of `IntoSignal` for a borrowed [`Computed`], cloning the handle into an owned signal.
+impl<T, Output> IntoSignal<Output> for &Computed<T>
+where
+    T: 'static + Clone,
+    Output: From<T> + 'static,
+{
+    type Signal = Map<Computed<T>, fn(T) -> Output, Output>;
+
+    fn into_signal(self) -> Self::Signal {
+        map(self.clone(), core::convert::Into::into)
     }
 }
 
@@ -137,3 +164,76 @@ impl<C: Signal, T: Clone + 'static> Signal for WithMetadata<C, T> {
 }
 
 impl_signal_wrapper_ops!(WithMetadata<C, T>, [C, T], C);
+
+#[cfg(test)]
+mod tests {
+    use alloc::{rc::Rc, vec::Vec};
+    use core::cell::RefCell;
+
+    use crate::{Binding, Computed, Signal, SignalExt, binding};
+
+    use super::{IntoComputed, IntoSignal};
+
+    fn accept_into_signal<Output>(input: impl IntoSignal<Output>) -> impl Signal<Output = Output> {
+        input.into_signal()
+    }
+
+    fn accept_into_computed<Output: 'static>(input: impl IntoComputed<Output>) -> Computed<Output> {
+        input.into_computed()
+    }
+
+    #[test]
+    fn binding_ref_implements_into_signal_with_owned_static_output() {
+        let source: Binding<i32> = binding(10);
+        let signal = {
+            let borrowed = &source;
+            accept_into_signal::<i64>(borrowed)
+        };
+
+        assert_eq!(signal.snapshot(), 10i64);
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen_clone = Rc::clone(&seen);
+        let _guard = signal.watch(move |ctx| {
+            seen_clone.borrow_mut().push(ctx.into_value());
+        });
+
+        source.set(42);
+        assert_eq!(signal.snapshot(), 42i64);
+        assert_eq!(*seen.borrow(), [42i64]);
+    }
+
+    #[test]
+    fn computed_ref_implements_into_signal_with_owned_static_output() {
+        let source: Binding<i32> = binding(3);
+        let computed = source.map(|n| n * 2).computed();
+        let signal = {
+            let borrowed: &Computed<i32> = &computed;
+            accept_into_signal::<i64>(borrowed)
+        };
+
+        assert_eq!(signal.snapshot(), 6i64);
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen_clone = Rc::clone(&seen);
+        let _guard = signal.watch(move |ctx| {
+            seen_clone.borrow_mut().push(ctx.into_value());
+        });
+
+        source.set(7);
+        assert_eq!(signal.snapshot(), 14i64);
+        assert_eq!(*seen.borrow(), [14i64]);
+    }
+
+    #[test]
+    fn into_computed_still_accepts_owned_values_and_signals() {
+        let source: Binding<i32> = binding(5);
+        let from_binding = accept_into_computed::<i64>(source.clone());
+        let from_computed = accept_into_computed::<i32>(source.computed());
+        let from_plain = accept_into_computed::<i64>(9i32);
+
+        assert_eq!(from_binding.snapshot(), 5i64);
+        assert_eq!(from_computed.snapshot(), 5i32);
+        assert_eq!(from_plain.snapshot(), 9i64);
+    }
+}
