@@ -1,4 +1,4 @@
-//! Benchmarks for the id diff behind `SignalCollection` and `StateList::replace`.
+//! Benchmarks for the id diff behind `SignalCollection` and `BindingList::replace`.
 //!
 //! Run with `cargo bench -p nami-core --bench diff`.
 

@@ -1,4 +1,4 @@
-//! Identity-keyed per-element two-way `Binding<T>` view on `StateList<T>`
+//! Identity-keyed per-element two-way `Binding<T>` view on `BindingList<T>`
 //! (water-rs/nami#90).
 
 use std::{
@@ -9,7 +9,7 @@ use std::{
 
 use nami::{
     Binding, CollectionExt, Identifiable, Project, Signal,
-    collection::{Collection, CollectionChange, CollectionWatcherGuard, Edit, StateList},
+    collection::{BindingList, Collection, CollectionChange, CollectionWatcherGuard, Edit},
     watcher::Context,
 };
 
@@ -95,7 +95,7 @@ fn todo(id: u64, title: &str, done: bool, clones: &Rc<AtomicUsize>) -> Todo {
 #[test]
 fn element_binding_writes_in_place_without_structural_rebuild_or_sibling_clones() {
     let clones = Rc::new(AtomicUsize::new(0));
-    let rows = StateList::from(vec![
+    let rows = BindingList::from(vec![
         todo(1, "milk", false, &clones),
         todo(2, "bread", false, &clones),
     ]);
@@ -155,7 +155,7 @@ fn element_binding_writes_in_place_without_structural_rebuild_or_sibling_clones(
 #[test]
 fn element_bindings_follow_structural_mutations_by_id() {
     let clones = Rc::new(AtomicUsize::new(0));
-    let mut rows = StateList::from(vec![
+    let mut rows = BindingList::from(vec![
         todo(1, "a", false, &clones),
         todo(2, "b", false, &clones),
         todo(3, "c", false, &clones),
@@ -211,7 +211,7 @@ fn element_bindings_follow_structural_mutations_by_id() {
 #[test]
 fn direct_list_updates_and_replace_notify_affected_element_bindings() {
     let clones = Rc::new(AtomicUsize::new(0));
-    let mut rows = StateList::from(vec![
+    let mut rows = BindingList::from(vec![
         todo(1, "a", false, &clones),
         todo(2, "b", false, &clones),
     ]);
@@ -255,7 +255,7 @@ fn direct_list_updates_and_replace_notify_affected_element_bindings() {
 #[test]
 fn removed_elements_retain_last_value_and_reattach_if_reinserted() {
     let clones = Rc::new(AtomicUsize::new(0));
-    let mut rows = StateList::from(vec![
+    let mut rows = BindingList::from(vec![
         todo(1, "first", false, &clones),
         todo(2, "second", false, &clones),
     ]);
@@ -292,7 +292,7 @@ fn removed_elements_retain_last_value_and_reattach_if_reinserted() {
 #[test]
 fn with_range_and_set_range_work_on_bindings() {
     let clones = Rc::new(AtomicUsize::new(0));
-    let mut rows = StateList::from(vec![
+    let mut rows = BindingList::from(vec![
         todo(1, "a", false, &clones),
         todo(2, "b", false, &clones),
         todo(3, "c", false, &clones),
@@ -328,7 +328,7 @@ fn with_range_and_set_range_work_on_bindings() {
 #[test]
 fn batched_element_and_structural_edits_coalesce() {
     let clones = Rc::new(AtomicUsize::new(0));
-    let mut rows = StateList::from(vec![
+    let mut rows = BindingList::from(vec![
         todo(1, "a", false, &clones),
         todo(2, "b", false, &clones),
         todo(3, "c", false, &clones),
@@ -410,7 +410,7 @@ fn batched_element_and_structural_edits_coalesce() {
 #[test]
 fn whole_element_watch_set_reidentify_pop_extend_and_detached_snapshot() {
     let clones = Rc::new(AtomicUsize::new(0));
-    let mut rows = StateList::from(vec![
+    let mut rows = BindingList::from(vec![
         todo(1, "a", false, &clones),
         todo(2, "b", false, &clones),
         todo(3, "c", false, &clones),
@@ -418,7 +418,7 @@ fn whole_element_watch_set_reidentify_pop_extend_and_detached_snapshot() {
     let bindings = rows.bindings();
     let bindings_clone = bindings.clone();
     assert!(!bindings_clone.is_empty());
-    assert!(format!("{bindings_clone:?}").contains("StateListBindings"));
+    assert!(format!("{bindings_clone:?}").contains("ElementBindings"));
 
     let b1 = bindings.get_item(0).expect("id 1");
     let b1_clone = b1.clone();
@@ -426,7 +426,7 @@ fn whole_element_watch_set_reidentify_pop_extend_and_detached_snapshot() {
     let b3 = bindings.get_item(2).expect("id 3");
 
     let (bindings_changes, guard) = record_changes(&bindings);
-    assert!(format!("{guard:?}").contains("StateListBindingsGuard"));
+    assert!(format!("{guard:?}").contains("ElementBindingsGuard"));
     let (whole1, _gw1) = record_signal(&b1);
     let (whole2, _gw2) = record_signal(&b2);
 

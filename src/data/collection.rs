@@ -4,21 +4,21 @@
 //!
 //! - [`Collection`]: the interface for observable collections, re-exported
 //!   from `nami-core`.
-//! - [`StateList<T>`]: an owned reactive list of [`Identifiable`] items.
+//! - [`BindingList<T>`]: an owned reactive list of [`Identifiable`] items.
 //! - [`SignalCollection`]: adapts a signal of `Vec<T>` snapshots.
 //! - [`AnyCollection<T, Id>`](AnyCollection): a type-erased collection.
 //!
 //! # Identity
 //!
 //! Every item knows its own id through [`Identifiable`], the way `SwiftUI`'s
-//! `Identifiable` works, and a `StateList` reports every notification as a
+//! `Identifiable` works, and a `BindingList` reports every notification as a
 //! [`CollectionChange`] aligned by id. Replacing the whole list with a
 //! reordered or front-inserted vector reports moves and insertions instead of
 //! rewriting every row, so a consumer never diffs snapshots itself.
 //!
 //! ```rust
 //! use nami::Identifiable;
-//! use nami::collection::{Collection, CollectionChange, Edit, StateList};
+//! use nami::collection::{Collection, CollectionChange, Edit, BindingList};
 //!
 //! #[derive(Clone, PartialEq)]
 //! struct Message {
@@ -35,7 +35,7 @@
 //! }
 //!
 //! let message = |id: u64, text: &str| Message { id, text: text.into() };
-//! let mut list = StateList::new();
+//! let mut list = BindingList::new();
 //! list.extend([message(1, "hi"), message(2, "there")]);
 //!
 //! let changes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -58,9 +58,9 @@
 //!
 //! ```rust
 //! use nami::SelfId;
-//! use nami::collection::StateList;
+//! use nami::collection::BindingList;
 //!
-//! let tags: StateList<SelfId<String>> = ["rust", "ui"].map(|t| SelfId::new(t.to_string())).into_iter().collect();
+//! let tags: BindingList<SelfId<String>> = ["rust", "ui"].map(|t| SelfId::new(t.to_string())).into_iter().collect();
 //! assert_eq!(tags.id(1).as_deref(), Some("ui"));
 //! ```
 //!
@@ -99,18 +99,18 @@ use crate::{
     reactive_core::erased::{ChangedFields, FieldBinding, FieldPath, Mutate, RefWatcher},
 };
 
-/// The callback a [`StateList`] stores per watcher: the whole snapshot plus the
+/// The callback a [`BindingList`] stores per watcher: the whole snapshot plus the
 /// change. Each registration slices the snapshot to its own range.
-type StateListWatcher<T> = dyn Fn(Context<Rc<Vec<T>>>, &CollectionChange);
+type BindingListWatcher<T> = dyn Fn(Context<Rc<Vec<T>>>, &CollectionChange);
 
 /// A reactive list of [`Identifiable`] items.
 ///
 /// Each item's id is [`Identifiable::id`]; wrap plain values in [`SelfId`]
-/// (`StateList<SelfId<String>>`) when the value is its own identity. Build one
-/// with [`StateList::new`], [`Default`], `From<Vec<T>>` or [`FromIterator`].
+/// (`BindingList<SelfId<String>>`) when the value is its own identity. Build one
+/// with [`BindingList::new`], [`Default`], `From<Vec<T>>` or [`FromIterator`].
 ///
 /// Mutators take `&mut self`, so a watcher (an `Fn` closure) cannot mutate a
-/// `StateList` it captured. Cloning a `StateList` still shares it, though, and storage
+/// `BindingList` it captured. Cloning a `BindingList` still shares it, though, and storage
 /// is copy-on-write as a safety net: a mutation copies the items only while a
 /// notification is handing them out.
 ///
@@ -136,28 +136,28 @@ type StateListWatcher<T> = dyn Fn(Context<Rc<Vec<T>>>, &CollectionChange);
 /// Changes made after the registration are composed again and delivered
 /// to every watcher at the end of the batch; if there are none, the end of
 /// the batch sends nothing for this list.
-pub struct StateList<T> {
-    state: Rc<StateListInner<T>>,
+pub struct BindingList<T> {
+    state: Rc<BindingListInner<T>>,
 }
 
-struct StateListInner<T> {
+struct BindingListInner<T> {
     items: RefCell<Rc<Vec<T>>>,
-    watchers: WatcherRegistry<StateListWatcher<T>>,
+    watchers: WatcherRegistry<BindingListWatcher<T>>,
     /// Per-element binding slots keyed by `T::Id`, allocated lazily on the
-    /// first [`StateList::bindings`] element access. Stored behind `Any` so
-    /// `StateList<T>` itself requires no `Identifiable` bound.
+    /// first [`BindingList::bindings`] element access. Stored behind `Any` so
+    /// `BindingList<T>` itself requires no `Identifiable` bound.
     slots: RefCell<Option<Box<dyn Any>>>,
     /// `Some` while a batch holds back this list's notifications — also
     /// the mark that the list already sits in the batch's pending list.
     #[cfg(feature = "batch")]
     batched: RefCell<Option<Batched>>,
-    /// How many notifications or [`StateList::with_range`] loans are running;
+    /// How many notifications or [`BindingList::with_range`] loans are running;
     /// debug builds only, to warn about mutations made from inside them.
     #[cfg(debug_assertions)]
     notifying: Cell<usize>,
 }
 
-/// What a [`StateList`] holds back while a batch is open: the composition of
+/// What a [`BindingList`] holds back while a batch is open: the composition of
 /// every change it made inside the batch and the union of the metadata
 /// they carried.
 #[cfg(feature = "batch")]
@@ -168,15 +168,15 @@ struct Batched {
     metadata: Metadata,
 }
 
-impl<T: fmt::Debug> fmt::Debug for StateList<T> {
+impl<T: fmt::Debug> fmt::Debug for BindingList<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("StateList")
+        f.debug_tuple("BindingList")
             .field(&self.state.items.borrow().as_slice())
             .finish()
     }
 }
 
-impl<T> Clone for StateList<T> {
+impl<T> Clone for BindingList<T> {
     fn clone(&self) -> Self {
         Self {
             state: Rc::clone(&self.state),
@@ -184,12 +184,12 @@ impl<T> Clone for StateList<T> {
     }
 }
 
-impl<T: Identifiable + 'static> StateList<T> {
+impl<T: Identifiable + 'static> BindingList<T> {
     /// Creates an empty list.
     ///
     /// ```rust
     /// use nami::Identifiable;
-    /// use nami::collection::StateList;
+    /// use nami::collection::BindingList;
     ///
     /// #[derive(Clone)]
     /// struct Todo {
@@ -206,10 +206,10 @@ impl<T: Identifiable + 'static> StateList<T> {
     /// }
     ///
     /// struct App {
-    ///     todos: StateList<Todo>,
+    ///     todos: BindingList<Todo>,
     /// }
     ///
-    /// let mut app = App { todos: StateList::new() };
+    /// let mut app = App { todos: BindingList::new() };
     /// app.todos.push(Todo { id: 1, title: "write docs".into() });
     /// assert_eq!(app.todos.id(0), Some(1));
     /// ```
@@ -227,7 +227,7 @@ impl<T: Identifiable + 'static> StateList<T> {
         Self {
             state: Rc::new_cyclic(|state| {
                 let origin = Origin::capture::<Self>(SignalIdentity::from_ptr(state.as_ptr()));
-                StateListInner {
+                BindingListInner {
                     items: RefCell::new(Rc::new(items)),
                     watchers: WatcherRegistry::with_origin(origin),
                     slots: RefCell::new(None),
@@ -291,7 +291,7 @@ impl<T: Identifiable + 'static> StateList<T> {
     /// [`Collection::with_range`]). Only the storage's reference count is
     /// bumped, and the list is not borrowed while `f` runs, so mutating it
     /// inside `f` through a clone works (via copy-on-write); it is the same
-    /// anti-pattern as [reentrant mutation](StateList#reentrant-mutation) and
+    /// anti-pattern as [reentrant mutation](BindingList#reentrant-mutation) and
     /// debug builds warn about it.
     pub fn with_range<R>(&self, range: impl RangeBounds<usize>, f: impl FnOnce(&[T]) -> R) -> R {
         let items = Rc::clone(&self.state.items.borrow());
@@ -333,17 +333,17 @@ impl<T: Identifiable + 'static> StateList<T> {
     /// `retain`, `clear`, `sort`, `replace`) propagate through `bindings()`
     /// with stable element identities.
     #[must_use]
-    pub fn bindings(&self) -> StateListBindings<T>
+    pub fn bindings(&self) -> ElementBindings<T>
     where
         T: Clone,
     {
-        StateListBindings { list: self.clone() }
+        ElementBindings { list: self.clone() }
     }
 
     /// Adds an element to the end of the list.
     ///
     /// Do not call this from inside a watcher of the same list (through a
-    /// clone): see [the note on reentrancy](StateList#reentrant-mutation).
+    /// clone): see [the note on reentrancy](BindingList#reentrant-mutation).
     pub fn push(&mut self, value: T)
     where
         T: Clone,
@@ -359,7 +359,7 @@ impl<T: Identifiable + 'static> StateList<T> {
     /// Appends every item of `values`.
     ///
     /// Do not call this from inside a watcher of the same list (through a
-    /// clone): see [the note on reentrancy](StateList#reentrant-mutation).
+    /// clone): see [the note on reentrancy](BindingList#reentrant-mutation).
     pub fn extend(&mut self, values: impl IntoIterator<Item = T>)
     where
         T: Clone,
@@ -376,7 +376,7 @@ impl<T: Identifiable + 'static> StateList<T> {
     /// Removes and returns the last element of the list.
     ///
     /// Do not call this from inside a watcher of the same list (through a
-    /// clone): see [the note on reentrancy](StateList#reentrant-mutation).
+    /// clone): see [the note on reentrancy](BindingList#reentrant-mutation).
     #[must_use]
     pub fn pop(&mut self) -> Option<T>
     where
@@ -397,7 +397,7 @@ impl<T: Identifiable + 'static> StateList<T> {
     /// Panics if `index > len`.
     ///
     /// Do not call this from inside a watcher of the same list (through a
-    /// clone): see [the note on reentrancy](StateList#reentrant-mutation).
+    /// clone): see [the note on reentrancy](BindingList#reentrant-mutation).
     pub fn insert(&mut self, index: usize, value: T)
     where
         T: Clone,
@@ -414,7 +414,7 @@ impl<T: Identifiable + 'static> StateList<T> {
     /// Panics if `index` is out of bounds.
     ///
     /// Do not call this from inside a watcher of the same list (through a
-    /// clone): see [the note on reentrancy](StateList#reentrant-mutation).
+    /// clone): see [the note on reentrancy](BindingList#reentrant-mutation).
     #[must_use]
     pub fn remove(&mut self, index: usize) -> T
     where
@@ -436,7 +436,7 @@ impl<T: Identifiable + 'static> StateList<T> {
     /// Panics if `from` or `to` is out of bounds.
     ///
     /// Do not call this from inside a watcher of the same list (through a
-    /// clone): see [the note on reentrancy](StateList#reentrant-mutation).
+    /// clone): see [the note on reentrancy](BindingList#reentrant-mutation).
     pub fn move_item(&mut self, from: usize, to: usize)
     where
         T: Clone,
@@ -467,7 +467,7 @@ impl<T: Identifiable + 'static> StateList<T> {
     ///
     /// Always reports the index as changed: an update when the new item has
     /// the same id as the old one, a removal plus an insertion when the id
-    /// changed. `StateList` does not require `PartialEq`, so whether the new
+    /// changed. `BindingList` does not require `PartialEq`, so whether the new
     /// value actually differs is never checked — unlike [`Self::replace`],
     /// a no-op write still notifies.
     ///
@@ -476,7 +476,7 @@ impl<T: Identifiable + 'static> StateList<T> {
     /// Panics if `index` is out of bounds.
     ///
     /// Do not call this from inside a watcher of the same list (through a
-    /// clone): see [the note on reentrancy](StateList#reentrant-mutation).
+    /// clone): see [the note on reentrancy](BindingList#reentrant-mutation).
     pub fn set(&mut self, index: usize, value: T) -> T
     where
         T: Clone,
@@ -521,7 +521,7 @@ impl<T: Identifiable + 'static> StateList<T> {
     /// Panics if `index` is out of bounds.
     ///
     /// Do not call this from inside a watcher of the same list (through a
-    /// clone): see [the note on reentrancy](StateList#reentrant-mutation).
+    /// clone): see [the note on reentrancy](BindingList#reentrant-mutation).
     pub fn update(&mut self, index: usize, f: impl FnOnce(&mut T))
     where
         T: Clone,
@@ -565,7 +565,7 @@ impl<T: Identifiable + 'static> StateList<T> {
     /// Keeps only the items for which `keep` returns `true`.
     ///
     /// Do not call this from inside a watcher of the same list (through a
-    /// clone): see [the note on reentrancy](StateList#reentrant-mutation).
+    /// clone): see [the note on reentrancy](BindingList#reentrant-mutation).
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool)
     where
         T: Clone,
@@ -600,7 +600,7 @@ impl<T: Identifiable + 'static> StateList<T> {
     /// Clears all elements from the list.
     ///
     /// Do not call this from inside a watcher of the same list (through a
-    /// clone): see [the note on reentrancy](StateList#reentrant-mutation).
+    /// clone): see [the note on reentrancy](BindingList#reentrant-mutation).
     pub fn clear(&mut self) {
         let len = self.len();
         if len == 0 {
@@ -618,7 +618,7 @@ impl<T: Identifiable + 'static> StateList<T> {
     /// moves.
     ///
     /// Do not call this from inside a watcher of the same list (through a
-    /// clone): see [the note on reentrancy](StateList#reentrant-mutation).
+    /// clone): see [the note on reentrancy](BindingList#reentrant-mutation).
     pub fn sort(&mut self)
     where
         T: Ord + Clone,
@@ -629,7 +629,7 @@ impl<T: Identifiable + 'static> StateList<T> {
     /// Sorts the list with a key extraction function; see [`Self::sort`].
     ///
     /// Do not call this from inside a watcher of the same list (through a
-    /// clone): see [the note on reentrancy](StateList#reentrant-mutation).
+    /// clone): see [the note on reentrancy](BindingList#reentrant-mutation).
     pub fn sort_by_key<K: Ord>(&mut self, mut key: impl FnMut(&T) -> K)
     where
         T: Clone,
@@ -641,7 +641,7 @@ impl<T: Identifiable + 'static> StateList<T> {
     /// [`Self::sort`].
     ///
     /// Do not call this from inside a watcher of the same list (through a
-    /// clone): see [the note on reentrancy](StateList#reentrant-mutation).
+    /// clone): see [the note on reentrancy](BindingList#reentrant-mutation).
     pub fn sort_by(&mut self, mut compare: impl FnMut(&T, &T) -> core::cmp::Ordering)
     where
         T: Clone,
@@ -671,7 +671,7 @@ impl<T: Identifiable + 'static> StateList<T> {
     /// items whose content differs (`!=`).
     ///
     /// Do not call this from inside a watcher of the same list (through a
-    /// clone): see [the note on reentrancy](StateList#reentrant-mutation).
+    /// clone): see [the note on reentrancy](BindingList#reentrant-mutation).
     #[must_use]
     pub fn replace(&mut self, items: Vec<T>) -> Vec<T>
     where
@@ -684,7 +684,7 @@ impl<T: Identifiable + 'static> StateList<T> {
     /// watchers.
     ///
     /// Do not call this from inside a watcher of the same list (through a
-    /// clone): see [the note on reentrancy](StateList#reentrant-mutation).
+    /// clone): see [the note on reentrancy](BindingList#reentrant-mutation).
     #[must_use]
     pub fn replace_with_metadata(&mut self, items: Vec<T>, metadata: Metadata) -> Vec<T>
     where
@@ -759,7 +759,7 @@ impl<T: Identifiable + 'static> StateList<T> {
     fn warn_if_reentrant(&self) {
         if self.state.notifying.get() > 0 {
             log::warn!(
-                "nami: a StateList was mutated from inside one of its own watchers or a \
+                "nami: a BindingList was mutated from inside one of its own watchers or a \
                  `with_range` callback; this copies every item and queues its \
                  notification behind the running one. Mutate it outside the \
                  callback instead"
@@ -812,7 +812,7 @@ impl<T: Identifiable + 'static> StateList<T> {
     }
 }
 
-impl<T: 'static> StateListInner<T> {
+impl<T: 'static> BindingListInner<T> {
     /// Hands watchers the current snapshot (a refcount, not a copy) and
     /// `change`; the caller has already checked the change is not empty
     /// and watchers are registered.
@@ -832,7 +832,7 @@ impl<T: 'static> StateListInner<T> {
 }
 
 #[cfg(feature = "batch")]
-impl<T: 'static> StateListInner<T> {
+impl<T: 'static> BindingListInner<T> {
     /// Before a watcher registers mid-batch: delivers the change held back
     /// so far to the watchers already registered and restarts the log at
     /// the current length. The list keeps its mark, and with it its entry
@@ -859,7 +859,7 @@ impl<T: 'static> StateListInner<T> {
 }
 
 #[cfg(feature = "batch")]
-impl<T: 'static> crate::batch::Flush for StateListInner<T> {
+impl<T: 'static> crate::batch::Flush for BindingListInner<T> {
     /// Drops the composed change — a discarded batch never notifies.
     fn unmark(&self) {
         self.batched.borrow_mut().take();
@@ -935,40 +935,40 @@ impl RangeCell {
     }
 }
 
-/// One [`StateList`] watch: its range and the user callback.
-struct StateListWatch<W> {
+/// One [`BindingList`] watch: its range and the user callback.
+struct BindingListWatch<W> {
     range: Rc<RangeCell>,
     watcher: W,
 }
 
-/// Guard of a [`StateList`] watcher; dropping it unregisters the watcher, and
+/// Guard of a [`BindingList`] watcher; dropping it unregisters the watcher, and
 /// [`CollectionWatcherGuard::set_range`] moves its range.
 #[must_use]
-pub struct StateListGuard<T: 'static> {
-    registration: RegistryGuard<StateListWatcher<T>>,
+pub struct BindingListGuard<T: 'static> {
+    registration: RegistryGuard<BindingListWatcher<T>>,
     range: Rc<RangeCell>,
 }
 
-impl<T> fmt::Debug for StateListGuard<T> {
+impl<T> fmt::Debug for BindingListGuard<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("StateListGuard")
+        f.debug_tuple("BindingListGuard")
             .field(&self.registration)
             .finish()
     }
 }
 
-impl<T: 'static> WatcherGuard for StateListGuard<T> {}
+impl<T: 'static> WatcherGuard for BindingListGuard<T> {}
 
-impl<T: 'static> CollectionWatcherGuard for StateListGuard<T> {
+impl<T: 'static> CollectionWatcherGuard for BindingListGuard<T> {
     fn set_bounds(&self, start: Bound<usize>, end: Bound<usize>) {
         self.range.set(start, end);
     }
 }
 
-impl<T: Identifiable + Clone + 'static> Collection for StateList<T> {
+impl<T: Identifiable + Clone + 'static> Collection for BindingList<T> {
     type Item = T;
     type Id = T::Id;
-    type Guard = StateListGuard<T>;
+    type Guard = BindingListGuard<T>;
 
     fn get_item(&self, index: usize) -> Option<T> {
         Self::get(self, index)
@@ -990,13 +990,13 @@ impl<T: Identifiable + Clone + 'static> Collection for StateList<T> {
         &self,
         range: impl RangeBounds<usize>,
         watcher: impl Fn(Context<&[T]>, &CollectionChange) + 'static,
-    ) -> StateListGuard<T> {
+    ) -> BindingListGuard<T> {
         let range = Rc::new(RangeCell::new(&range));
-        let watch = StateListWatch {
+        let watch = BindingListWatch {
             range: Rc::clone(&range),
             watcher,
         };
-        let callback: Rc<StateListWatcher<T>> = Rc::new({
+        let callback: Rc<BindingListWatcher<T>> = Rc::new({
             move |context: Context<Rc<Vec<T>>>, change: &CollectionChange| {
                 let range = watch.range.resolve(context.value().len());
                 let (items, metadata) = context.into_parts();
@@ -1005,14 +1005,14 @@ impl<T: Identifiable + Clone + 'static> Collection for StateList<T> {
         });
         #[cfg(feature = "batch")]
         self.state.deliver_held_back();
-        StateListGuard {
+        BindingListGuard {
             registration: self.state.watchers.insert_as_guard(callback),
             range,
         }
     }
 }
 
-impl<T: Identifiable + 'static> StateListInner<T> {
+impl<T: Identifiable + 'static> BindingListInner<T> {
     fn has_slots(&self) -> bool {
         self.slots.borrow().as_ref().is_some_and(|boxed| {
             boxed
@@ -1056,13 +1056,13 @@ impl<T: Identifiable + 'static> StateListInner<T> {
     }
 }
 
-impl<T: Identifiable + Clone + 'static> StateListInner<T> {
+impl<T: Identifiable + Clone + 'static> BindingListInner<T> {
     fn get_or_create_slot(self: &Rc<Self>, id: T::Id, index_hint: usize) -> Rc<ElementSlot<T>> {
         let mut slots = self.slots.borrow_mut();
         let map = slots
             .get_or_insert_with(|| Box::new(BTreeMap::<T::Id, Weak<ElementSlot<T>>>::new()))
             .downcast_mut::<BTreeMap<T::Id, Weak<ElementSlot<T>>>>()
-            .expect("slot table type matches StateListInner<T>");
+            .expect("slot table type matches BindingListInner<T>");
         if let Some(existing) = map.get(&id).and_then(Weak::upgrade) {
             existing.index_hint.set(index_hint);
             return existing;
@@ -1186,7 +1186,7 @@ impl<T> ElementSnapshot<T> {
 }
 
 /// Last known value retained by an [`ElementSlot`] after its item is removed
-/// from the backing [`StateList`] while a [`Binding<T>`] handle still exists.
+/// from the backing [`BindingList`] while a [`Binding<T>`] handle still exists.
 enum DetachedItem<T> {
     Owned(Rc<T>),
     Slice { items: Rc<Vec<T>>, index: usize },
@@ -1220,7 +1220,7 @@ impl<T> DetachedItem<T> {
 type ElementWatcher<T> = dyn Fn(Context<ElementSnapshot<T>>, &ChangedFields);
 
 struct ElementSlot<T: Identifiable + 'static> {
-    list: Rc<StateListInner<T>>,
+    list: Rc<BindingListInner<T>>,
     id: T::Id,
     index_hint: Cell<usize>,
     detached: RefCell<Option<DetachedItem<T>>>,
@@ -1324,7 +1324,7 @@ impl<T: Identifiable + Clone + 'static> ElementSlot<T> {
     }
 
     fn with_mut_at(self: &Rc<Self>, path: FieldPath, f: impl FnOnce(&mut T)) {
-        let list = StateList {
+        let list = BindingList {
             state: Rc::clone(&self.list),
         };
         let index = {
@@ -1346,7 +1346,7 @@ impl<T: Identifiable + Clone + 'static> ElementSlot<T> {
             if let Some(fallback) = reidentified {
                 self.list.detach_id_if_absent(&self.id, fallback);
                 self.list.on_inserted_range(index..index + 1);
-                list.notify(StateList::<T>::reidentified(index));
+                list.notify(BindingList::<T>::reidentified(index));
             } else {
                 let snapshot = ElementSnapshot::Live {
                     items: Rc::clone(&self.list.items.borrow()),
@@ -1475,27 +1475,25 @@ impl<T: Identifiable + Clone + 'static> FieldBinding for ElementBinding<T> {
     }
 }
 
-/// A reactive collection view over a [`StateList<T>`] yielding one two-way
+/// A reactive collection view over a [`BindingList<T>`] yielding one two-way
 /// [`Binding<T>`] per element, tracked by [`Identifiable::Id`].
 ///
-/// Created by [`StateList::bindings`]. Writing through a yielded [`Binding<T>`]
+/// Created by [`BindingList::bindings`]. Writing through a yielded [`Binding<T>`]
 /// mutates the element in place and notifies only that element's watchers (and
 /// its projected fields) without emitting a structural update on
-/// `StateListBindings`. Structural edits on the backing [`StateList`] propagate
+/// `ElementBindings`. Structural edits on the backing [`BindingList`] propagate
 /// through [`Collection::watch`] with stable item identities.
-pub struct StateListBindings<T> {
-    list: StateList<T>,
+pub struct ElementBindings<T> {
+    list: BindingList<T>,
 }
 
-impl<T: fmt::Debug> fmt::Debug for StateListBindings<T> {
+impl<T: fmt::Debug> fmt::Debug for ElementBindings<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("StateListBindings")
-            .field(&self.list)
-            .finish()
+        f.debug_tuple("ElementBindings").field(&self.list).finish()
     }
 }
 
-impl<T> Clone for StateListBindings<T> {
+impl<T> Clone for ElementBindings<T> {
     fn clone(&self) -> Self {
         Self {
             list: self.list.clone(),
@@ -1503,7 +1501,7 @@ impl<T> Clone for StateListBindings<T> {
     }
 }
 
-impl<T: Identifiable + Clone + 'static> StateListBindings<T> {
+impl<T: Identifiable + Clone + 'static> ElementBindings<T> {
     /// Returns the number of elements in the backing list.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -1531,33 +1529,33 @@ impl<T: Identifiable + Clone + 'static> StateListBindings<T> {
     }
 }
 
-/// Guard of a [`StateListBindings`] watcher; dropping it unregisters the
+/// Guard of a [`ElementBindings`] watcher; dropping it unregisters the
 /// watcher, and [`CollectionWatcherGuard::set_range`] moves its range.
 #[must_use]
-pub struct StateListBindingsGuard<T: 'static> {
-    inner: StateListGuard<T>,
+pub struct ElementBindingsGuard<T: 'static> {
+    inner: BindingListGuard<T>,
 }
 
-impl<T> fmt::Debug for StateListBindingsGuard<T> {
+impl<T> fmt::Debug for ElementBindingsGuard<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("StateListBindingsGuard")
+        f.debug_tuple("ElementBindingsGuard")
             .field(&self.inner)
             .finish()
     }
 }
 
-impl<T: 'static> WatcherGuard for StateListBindingsGuard<T> {}
+impl<T: 'static> WatcherGuard for ElementBindingsGuard<T> {}
 
-impl<T: 'static> CollectionWatcherGuard for StateListBindingsGuard<T> {
+impl<T: 'static> CollectionWatcherGuard for ElementBindingsGuard<T> {
     fn set_bounds(&self, start: Bound<usize>, end: Bound<usize>) {
         self.inner.set_bounds(start, end);
     }
 }
 
-impl<T: Identifiable + Clone + 'static> Collection for StateListBindings<T> {
+impl<T: Identifiable + Clone + 'static> Collection for ElementBindings<T> {
     type Item = Binding<T>;
     type Id = T::Id;
-    type Guard = StateListBindingsGuard<T>;
+    type Guard = ElementBindingsGuard<T>;
 
     fn get_item(&self, index: usize) -> Option<Binding<T>> {
         Self::get(self, index)
@@ -1594,7 +1592,7 @@ impl<T: Identifiable + Clone + 'static> Collection for StateListBindings<T> {
         let range_cell = Rc::new(RangeCell::new(&range));
         let state = Rc::clone(&self.list.state);
         let watch_range = Rc::clone(&range_cell);
-        let callback: Rc<StateListWatcher<T>> = Rc::new(
+        let callback: Rc<BindingListWatcher<T>> = Rc::new(
             move |context: Context<Rc<Vec<T>>>, change: &CollectionChange| {
                 let structural = strip_updates(change);
                 if structural.is_empty() {
@@ -1610,8 +1608,8 @@ impl<T: Identifiable + Clone + 'static> Collection for StateListBindings<T> {
         );
         #[cfg(feature = "batch")]
         self.list.state.deliver_held_back();
-        StateListBindingsGuard {
-            inner: StateListGuard {
+        ElementBindingsGuard {
+            inner: BindingListGuard {
                 registration: self.list.state.watchers.insert_as_guard(callback),
                 range: range_cell,
             },
@@ -1619,21 +1617,21 @@ impl<T: Identifiable + Clone + 'static> Collection for StateListBindings<T> {
     }
 }
 
-impl<T: Identifiable + 'static> Default for StateList<T> {
+impl<T: Identifiable + 'static> Default for BindingList<T> {
     #[track_caller]
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T: Identifiable + 'static> From<Vec<T>> for StateList<T> {
+impl<T: Identifiable + 'static> From<Vec<T>> for BindingList<T> {
     #[track_caller]
     fn from(items: Vec<T>) -> Self {
         Self::from_vec(items)
     }
 }
 
-impl<T: Identifiable + 'static> FromIterator<T> for StateList<T> {
+impl<T: Identifiable + 'static> FromIterator<T> for BindingList<T> {
     #[track_caller]
     fn from_iter<It: IntoIterator<Item = T>>(iter: It) -> Self {
         Self::from_vec(iter.into_iter().collect())
@@ -1642,7 +1640,7 @@ impl<T: Identifiable + 'static> FromIterator<T> for StateList<T> {
 
 /// Iterates the items, without cloning them when this is the last handle to
 /// the list.
-impl<T: Clone + 'static> IntoIterator for StateList<T> {
+impl<T: Clone + 'static> IntoIterator for BindingList<T> {
     type Item = T;
     type IntoIter = alloc::vec::IntoIter<T>;
 
@@ -1654,8 +1652,8 @@ impl<T: Clone + 'static> IntoIterator for StateList<T> {
     }
 }
 
-/// Iterates a snapshot of the items; see [`StateList::iter`].
-impl<T: Identifiable + Clone + 'static> IntoIterator for &StateList<T> {
+/// Iterates a snapshot of the items; see [`BindingList::iter`].
+impl<T: Identifiable + Clone + 'static> IntoIterator for &BindingList<T> {
     type Item = T;
     type IntoIter = alloc::vec::IntoIter<T>;
 
@@ -1667,8 +1665,8 @@ impl<T: Identifiable + Clone + 'static> IntoIterator for &StateList<T> {
 /// Adapts a signal of vector snapshots into a reactive collection.
 ///
 /// Every new snapshot is aligned with the previous one by id, so watchers
-/// receive the same insertions, removals, moves and updates a [`StateList`]
-/// reports for [`StateList::replace`].
+/// receive the same insertions, removals, moves and updates a [`BindingList`]
+/// reports for [`BindingList::replace`].
 #[derive(Debug, Clone)]
 pub struct SignalCollection<S> {
     signal: S,
@@ -1820,8 +1818,8 @@ mod tests {
         Row { id, text }
     }
 
-    fn rows(items: Vec<Row>) -> StateList<Row> {
-        StateList::from(items)
+    fn rows(items: Vec<Row>) -> BindingList<Row> {
+        BindingList::from(items)
     }
 
     /// Value-identified items.
@@ -1829,7 +1827,7 @@ mod tests {
         values.into_iter().map(SelfId::new).collect()
     }
 
-    fn values(list: &StateList<SelfId<i32>>) -> Vec<i32> {
+    fn values(list: &BindingList<SelfId<i32>>) -> Vec<i32> {
         list.iter().map(SelfId::into_inner).collect()
     }
 
@@ -1839,10 +1837,11 @@ mod tests {
         // inherent methods through a module that does not import it.
         mod reads {
             use crate::SelfId;
-            use crate::collection::StateList;
+            use crate::collection::BindingList;
 
             pub fn check() {
-                let list: StateList<SelfId<i32>> = [1, 2, 3].into_iter().map(SelfId::new).collect();
+                let list: BindingList<SelfId<i32>> =
+                    [1, 2, 3].into_iter().map(SelfId::new).collect();
                 assert_eq!(list.len(), 3);
                 assert!(!list.is_empty());
                 assert_eq!(list.get(1), Some(SelfId::new(2)));
@@ -1887,7 +1886,7 @@ mod tests {
 
     #[test]
     fn clear_and_retain_report_removals() {
-        let mut list = StateList::from(vals([1, 2, 3, 4, 5]));
+        let mut list = BindingList::from(vals([1, 2, 3, 4, 5]));
         let (changes, _guard) = record(&list);
 
         list.retain(|value| **value % 2 == 1);
@@ -1906,7 +1905,7 @@ mod tests {
 
     #[test]
     fn sort_reports_moves() {
-        let mut list = StateList::from(vals([1, 2, 3, 0]));
+        let mut list = BindingList::from(vals([1, 2, 3, 0]));
         let (changes, _guard) = record(&list);
 
         list.sort();
@@ -1941,7 +1940,7 @@ mod tests {
 
     #[test]
     fn duplicate_ids_never_panic() {
-        let mut list: StateList<SelfId<String>> = StateList::new();
+        let mut list: BindingList<SelfId<String>> = BindingList::new();
         list.extend(["buy milk", "buy milk"].map(|s| SelfId::new(s.to_string())));
         let (changes, _guard) = record(&list);
 
@@ -1957,7 +1956,7 @@ mod tests {
 
     #[test]
     fn self_id_lists_align_by_value() {
-        let mut list: StateList<SelfId<String>> = ["a", "b", "c"]
+        let mut list: BindingList<SelfId<String>> = ["a", "b", "c"]
             .map(|s| s.to_string().self_id())
             .into_iter()
             .collect();
@@ -1979,7 +1978,7 @@ mod tests {
     #[test]
     fn use_id_lists_align_by_key() {
         let key: fn(&(u32, &'static str)) -> u32 = |pair| pair.0;
-        let mut list: StateList<UseId<(u32, &'static str), _>> = [(1, "a"), (2, "b")]
+        let mut list: BindingList<UseId<(u32, &'static str), _>> = [(1, "a"), (2, "b")]
             .map(|pair| pair.use_id(key))
             .into_iter()
             .collect();
@@ -2018,7 +2017,7 @@ mod tests {
 
     #[test]
     fn watchers_see_each_state_and_clone_what_they_keep() {
-        let mut list = StateList::from(vals([1, 2]));
+        let mut list = BindingList::from(vals([1, 2]));
         let retained = Rc::new(RefCell::new(Vec::new()));
         let _guard = list.watch(.., {
             let retained = retained.clone();
@@ -2036,7 +2035,7 @@ mod tests {
 
     #[test]
     fn ranged_watchers_get_their_slice_and_collection_wide_changes() {
-        let mut list = StateList::from(vals([0, 1, 2, 3, 4]));
+        let mut list = BindingList::from(vals([0, 1, 2, 3, 4]));
         let seen = Rc::new(RefCell::new(Vec::new()));
         let _guard = list.watch(2..4, {
             let seen = seen.clone();
@@ -2062,7 +2061,7 @@ mod tests {
 
         // Watches `range` of a fresh `0..5` list, then appends `5`.
         let first = |range: (Bound<usize>, Bound<usize>)| {
-            let mut list = StateList::from(vals([0, 1, 2, 3, 4]));
+            let mut list = BindingList::from(vals([0, 1, 2, 3, 4]));
             let seen = Rc::new(RefCell::new(Vec::new()));
             let _guard = list.watch(range, {
                 let seen = seen.clone();
@@ -2084,7 +2083,7 @@ mod tests {
 
     #[test]
     fn dropping_the_guard_stops_notifications() {
-        let mut list: StateList<SelfId<i32>> = StateList::new();
+        let mut list: BindingList<SelfId<i32>> = BindingList::new();
         let (changes, guard) = record(&list);
         list.push(SelfId::new(1));
         drop(guard);
@@ -2094,7 +2093,7 @@ mod tests {
 
     #[test]
     fn clones_share_the_list() {
-        let mut a = StateList::from(vals([1, 2, 3]));
+        let mut a = BindingList::from(vals([1, 2, 3]));
         let b = a.clone();
         a.push(SelfId::new(4));
         assert_eq!(b.len(), 4);
@@ -2160,24 +2159,24 @@ mod tests {
     #[test]
     fn conversions_infer_the_item_type() {
         struct Holder {
-            list: StateList<SelfId<String>>,
+            list: BindingList<SelfId<String>>,
         }
 
-        let from = StateList::from(vec![row(5, "a"), row(6, "b")]);
+        let from = BindingList::from(vec![row(5, "a"), row(6, "b")]);
         assert_eq!(from.id(1), Some(6));
 
-        let collected: StateList<_> = (0..3).map(SelfId::new).collect();
+        let collected: BindingList<_> = (0..3).map(SelfId::new).collect();
         assert_eq!(collected.id(2), Some(2));
         assert_eq!(values(&collected), vec![0, 1, 2]);
 
-        let collected = core::iter::once(row(1, "a")).collect::<StateList<_>>();
+        let collected = core::iter::once(row(1, "a")).collect::<BindingList<_>>();
         assert_eq!(collected.id(0), Some(1));
 
-        let default: StateList<Row> = StateList::default();
+        let default: BindingList<Row> = BindingList::default();
         assert!(default.is_empty());
 
         let mut holder = Holder {
-            list: StateList::new(),
+            list: BindingList::new(),
         };
         holder.list.push(SelfId::new("a".into()));
         assert_eq!(holder.list.id(0).as_deref(), Some("a"));
@@ -2218,9 +2217,9 @@ mod tests {
 
         let make = || vec![Counted(1), Counted(2)];
         // Item ids.
-        check(&StateList::from(make()), 2);
+        check(&BindingList::from(make()), 2);
         check(&make(), 2);
-        check(&AnyCollection::new(StateList::from(make())), 2);
+        check(&AnyCollection::new(BindingList::from(make())), 2);
         check(&Box::new(make()), 2);
         // Index ids.
         check(&[Counted(1), Counted(2)], 1);
@@ -2263,7 +2262,7 @@ mod tests {
 
     #[test]
     fn list_set_range() {
-        let mut list = StateList::from(vals([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]));
+        let mut list = BindingList::from(vals([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]));
         check_set_range(&list);
 
         // Later mutations are sliced to the new range.
@@ -2293,7 +2292,7 @@ mod tests {
 
     #[test]
     fn any_collection_set_range() {
-        let mut list = StateList::from(vals([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]));
+        let mut list = BindingList::from(vals([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]));
         let any = AnyCollection::new(list.clone());
         check_set_range(&any);
 
@@ -2311,7 +2310,7 @@ mod tests {
 
     #[test]
     fn reentrant_mutation_still_works() {
-        let mut list = StateList::from(vals([1, 2]));
+        let mut list = BindingList::from(vals([1, 2]));
         let seen: Seen = Rc::new(RefCell::new(Vec::new()));
         let _guard = list.watch(.., {
             let seen = seen.clone();
@@ -2348,7 +2347,7 @@ mod tests {
 
     #[test]
     fn with_range_lends_a_clamped_slice() {
-        let list = StateList::from(vals([0, 1, 2, 3, 4]));
+        let list = BindingList::from(vals([0, 1, 2, 3, 4]));
         let ids = |items: &[SelfId<i32>]| items.iter().map(|v| **v).collect::<Vec<_>>();
         assert_eq!(list.with_range(1..3, ids), vec![1, 2]);
         assert_eq!(list.with_range(3.., ids), vec![3, 4]);
@@ -2370,7 +2369,7 @@ mod tests {
 
     #[test]
     fn reentrant_mutation_in_with_range_copies_instead_of_panicking() {
-        let list = StateList::from(vals([1, 2, 3]));
+        let list = BindingList::from(vals([1, 2, 3]));
         let (changes, _guard) = record(&list);
         let seen = list.with_range(.., |items| {
             let mut handle = list.clone();
@@ -2388,7 +2387,7 @@ mod tests {
     fn importing_collection_does_not_shadow_slice_methods() {
         // `Collection` is in scope here and implemented for `&'static [T]`;
         // the slice's own `len`/`is_empty`/`get` must still be picked.
-        let list = StateList::from(vals([1, 2]));
+        let list = BindingList::from(vals([1, 2]));
         let lens = Rc::new(RefCell::new(Vec::new()));
         let mut handle = list.clone();
         let _guard = list.watch(.., {
@@ -2410,7 +2409,7 @@ mod tests {
 
     #[test]
     fn watch_delivers_nothing_until_a_change() {
-        let list = StateList::from(vals([1, 2]));
+        let list = BindingList::from(vals([1, 2]));
         let (changes, _guard) = record(&list);
         assert!(changes.borrow().is_empty());
 
@@ -2472,27 +2471,27 @@ mod tests {
     #[test]
     #[should_panic(expected = "move_item source index")]
     fn move_item_panics_when_from_out_of_bounds() {
-        let mut list = StateList::from(vals([1, 2]));
+        let mut list = BindingList::from(vals([1, 2]));
         list.move_item(2, 0);
     }
 
     #[test]
     #[should_panic(expected = "move_item destination index")]
     fn move_item_panics_when_to_out_of_bounds() {
-        let mut list = StateList::from(vals([1, 2]));
+        let mut list = BindingList::from(vals([1, 2]));
         list.move_item(0, 2);
     }
 
     #[test]
     #[should_panic(expected = "move_item source index")]
     fn move_item_panics_when_equal_indices_out_of_bounds() {
-        let mut list = StateList::from(vals([1, 2]));
+        let mut list = BindingList::from(vals([1, 2]));
         list.move_item(2, 2);
     }
 
     #[test]
     fn move_item_reentrant_preserves_order_and_snapshot() {
-        let mut list = StateList::from(vals([1, 2, 3]));
+        let mut list = BindingList::from(vals([1, 2, 3]));
         let seen: Seen = Rc::new(RefCell::new(Vec::new()));
         let _guard = list.watch(.., {
             let seen = seen.clone();
@@ -2541,7 +2540,7 @@ mod tests {
             }
         }
 
-        let list = StateList::from(vec![Counted(10), Counted(20), Counted(30), Counted(20)]);
+        let list = BindingList::from(vec![Counted(10), Counted(20), Counted(30), Counted(20)]);
         let before = CLONES.load(Ordering::Relaxed);
         assert_eq!(list.position(&10), Some(0));
         assert_eq!(list.position(&20), Some(1));
