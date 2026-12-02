@@ -34,6 +34,8 @@ pub use project::Project;
 pub use reactive_core::SignalExt;
 #[doc(inline)]
 pub use signal::{Computed, Signal, SignalIdentity};
+#[doc(inline)]
+pub use zip::SignalTuple;
 
 #[cfg(feature = "batch")]
 #[doc(inline)]
