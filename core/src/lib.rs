@@ -113,6 +113,7 @@ pub mod id;
 pub mod observe;
 pub mod watcher;
 
+pub use collection::CollectionExt;
 pub use id::{Identifiable, IdentifiableExt, SelfId, UseId};
 
 /// The core trait for reactive system.
