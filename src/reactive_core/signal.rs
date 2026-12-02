@@ -3,8 +3,7 @@
 //!
 //! The core abstractions include:
 //! - `Signal` - A trait for values that can be computed and watched for changes
-//! - `IntoSignal` - Conversion trait for working with signals
-//! - `IntoComputed` - Conversion trait for creating computed values
+//! - `IntoSignal` - Conversion trait for working with signals and creating computed values
 //!
 //! This system enables building reactive data flows where computations automatically
 //! re-execute when their dependencies change, similar to reactive programming models
@@ -28,25 +27,17 @@ pub use nami_core::{Signal, SignalIdentity};
     label = "expected a `{Output}` value, `Binding<{Output}>`, `Computed<{Output}>`, or `Signal<Output = {Output}>`",
     note = "a plain `{Output}` value, `Binding<{Output}>`, `Computed<{Output}>`, or any `Signal<Output = {Output}>` satisfies this bound; if you hold a `&Binding<{Output}>`, pass `binding.clone()` instead"
 )]
-pub trait IntoSignal<Output> {
+pub trait IntoSignal<Output: 'static>: Sized + 'static {
     /// The specific computation type that will be produced.
     type Signal: Signal<Output = Output>;
 
     /// Convert this value into a computation.
     fn into_signal(self) -> Self::Signal;
-}
 
-/// A trait for converting a value directly into a `Computed<Output>`.
-///
-/// This is a convenience trait that builds on `IntoSignal`.
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be converted into `Computed<{Output}>`",
-    label = "expected a `{Output}` value, `Binding<{Output}>`, `Computed<{Output}>`, or `Signal<Output = {Output}>`",
-    note = "a plain `{Output}` value, `Binding<{Output}>`, `Computed<{Output}>`, or any `Signal<Output = {Output}>` satisfies this bound; if you hold a `&Binding<{Output}>`, pass `binding.clone()` instead"
-)]
-pub trait IntoComputed<Output>: IntoSignal<Output> + 'static {
-    /// Convert this value into a `Computed<Output>`.
-    fn into_computed(self) -> Computed<Output>;
+    /// Convert this value into a [`Computed<Output>`].
+    fn into_computed(self) -> Computed<Output> {
+        Computed::new(self.into_signal())
+    }
 }
 
 /// Blanket implementation of `IntoSignal` for any type that implements `Signal`.
@@ -63,18 +54,6 @@ where
     /// Convert this computation into one that produces the desired output type.
     fn into_signal(self) -> Self::Signal {
         map(self, core::convert::Into::into)
-    }
-}
-
-/// Blanket implementation of `IntoComputed` for any type that implements `IntoSignal`.
-impl<C, Output: 'static> IntoComputed<Output> for C
-where
-    C: IntoSignal<Output> + 'static,
-    C::Signal: Clone + 'static,
-{
-    /// Convert this value into a `Computed<Output>`.
-    fn into_computed(self) -> Computed<Output> {
-        Computed::new(self.into_signal())
     }
 }
 
@@ -137,3 +116,45 @@ impl<C: Signal, T: Clone + 'static> Signal for WithMetadata<C, T> {
 }
 
 impl_signal_wrapper_ops!(WithMetadata<C, T>, [C, T], C);
+
+#[cfg(test)]
+mod tests {
+    use alloc::{rc::Rc, vec::Vec};
+    use core::cell::RefCell;
+
+    use crate::{Binding, Computed, Signal, SignalExt, binding};
+
+    use super::IntoSignal;
+
+    #[test]
+    fn into_signal_provides_into_computed_and_static_bound() {
+        fn build_static_closure<Output: 'static>(
+            input: impl IntoSignal<Output> + Clone,
+        ) -> impl FnOnce() -> Computed<Output> + 'static {
+            move || input.into_computed()
+        }
+
+        let source: Binding<i32> = binding(7);
+        let computed = source.map(|n| n * 3).computed();
+
+        let from_binding: Computed<i32> = source.clone().into_computed();
+        let from_computed: Computed<i32> = computed.into_computed();
+        let from_plain: Computed<i64> = 11i32.into_computed();
+        let from_closure = build_static_closure::<i64>(source.clone())();
+
+        assert_eq!(from_binding.snapshot(), 7);
+        assert_eq!(from_computed.snapshot(), 21);
+        assert_eq!(from_plain.snapshot(), 11i64);
+        assert_eq!(from_closure.snapshot(), 7i64);
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen_clone = Rc::clone(&seen);
+        let _guard = from_closure.watch(move |ctx| {
+            seen_clone.borrow_mut().push(ctx.into_value());
+        });
+
+        source.set(9);
+        assert_eq!(from_closure.snapshot(), 9i64);
+        assert_eq!(*seen.borrow(), [9i64]);
+    }
+}
