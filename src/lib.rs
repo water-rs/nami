@@ -25,6 +25,8 @@ pub use support::{debug, utils};
 #[doc(inline)]
 pub use binding::{Binding, Container, CustomBinding, binding};
 #[doc(inline)]
+pub use collection::CollectionExt;
+#[doc(inline)]
 pub use constant::constant;
 #[doc(inline)]
 pub use project::Project;
