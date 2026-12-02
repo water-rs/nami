@@ -179,6 +179,13 @@ fn list_pushes_with_a_watcher_never_copy() {
 }
 
 #[test]
+fn list_move_item_with_a_watcher_does_not_allocate() {
+    let (mut list, _guard) = watched_list();
+    assert_eq!(allocations(|| list.move_item(0, 500)), 0);
+    assert_eq!(allocations(|| list.move_item(500, 0)), 0);
+}
+
+#[test]
 fn cloning_a_container_binding_does_not_allocate() {
     // A container-backed binding is a tagged `Rc` pointer: cloning bumps the
     // refcount in place (water-rs/nami#49).
