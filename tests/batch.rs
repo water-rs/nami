@@ -261,6 +261,31 @@ fn batched_list_mutations_that_cancel_out_do_not_notify() {
 }
 
 #[test]
+fn batched_list_moves_compose_and_cancel() {
+    let mut list = self_id_list(&[1, 2, 3, 4]);
+    let mirror = mirror_list(&list);
+
+    nami::batch(|| {
+        list.move_item(0, 3);
+        list.move_item(3, 0);
+    });
+    assert!(
+        mirror.changes.borrow().is_empty(),
+        "cancelling moves inside a batch emit nothing"
+    );
+
+    nami::batch(|| {
+        list.move_item(0, 2);
+        list.move_item(2, 3);
+    });
+    assert_eq!(
+        *mirror.changes.borrow(),
+        vec![CollectionChange::moved(0, 3)]
+    );
+    assert_eq!(mirror.items.borrow().as_slice(), list.snapshot().as_slice());
+}
+
+#[test]
 fn a_list_watcher_registered_mid_batch_starts_from_the_current_snapshot() {
     let mut list = self_id_list(&[1, 2, 3]);
     let early = mirror_list(&list);
