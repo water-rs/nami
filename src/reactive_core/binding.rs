@@ -154,6 +154,11 @@ impl<T: 'static> Binding<T> {
         Self(ErasedBinding::binding(custom))
     }
 
+    /// Creates a binding backed by a field-aware [`FieldBinding`] implementation.
+    pub(crate) fn from_field_binding(custom: impl FieldBinding<Output = T>) -> Self {
+        Self(ErasedBinding::field_binding(custom))
+    }
+
     /// Gets mutable access to the binding's value through a guard.
     ///
     /// When the guard is dropped, the binding is updated with the modified value.

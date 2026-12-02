@@ -331,3 +331,49 @@ fn projected_scalar_field_write_with_heavy_siblings_does_not_allocate() {
         0
     );
 }
+
+#[test]
+fn statelist_bindings_projected_scalar_write_does_not_allocate() {
+    use nami::collection::{Collection, StateList};
+
+    #[derive(Clone, nami::Project)]
+    struct Row {
+        id: u64,
+        title: String,
+        done: bool,
+    }
+    impl nami::Identifiable for Row {
+        type Id = u64;
+        fn id(&self) -> u64 {
+            self.id
+        }
+    }
+
+    let rows: StateList<Row> = (0..100)
+        .map(|id| Row {
+            id,
+            title: format!("row-{id}"),
+            done: false,
+        })
+        .collect();
+    let bindings = rows.bindings();
+    let _g_bindings = bindings.watch(.., |_, _| {});
+    let first = bindings.get_item(0).expect("row 0");
+    let projected = first.project();
+    let _g_title = projected.title.watch(|_: Context<String>| {});
+    let _g_done = projected.done.watch(|_: Context<bool>| {});
+
+    assert_eq!(allocations(|| projected.done.set(true)), 0);
+    assert_eq!(
+        allocations(|| {
+            let _ = projected.done.snapshot();
+        }),
+        0
+    );
+    assert_eq!(
+        allocations(|| {
+            let _ = projected.title.with_ref(String::len);
+        }),
+        0
+    );
+}

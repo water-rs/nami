@@ -129,7 +129,7 @@ pub enum ChangedFields {
 }
 
 impl ChangedFields {
-    fn from_path(path: FieldPath) -> Self {
+    pub fn from_path(path: FieldPath) -> Self {
         if path.is_root() {
             Self::All
         } else {
@@ -137,7 +137,7 @@ impl ChangedFields {
         }
     }
 
-    fn overlaps(&self, watched: &[usize]) -> bool {
+    pub fn overlaps(&self, watched: &[usize]) -> bool {
         match self {
             Self::All => true,
             Self::Path(path) => path.overlaps(watched),
@@ -147,7 +147,7 @@ impl ChangedFields {
     }
 
     #[cfg(feature = "batch")]
-    fn merge(&mut self, incoming: FieldPath) {
+    pub fn merge(&mut self, incoming: FieldPath) {
         if matches!(self, Self::All) {
             return;
         }
