@@ -1,20 +1,15 @@
 //! Type-erased heap storage shared by [`Binding`](crate::Binding) and
 //! [`Computed`](crate::Computed).
 //!
-//! Each erased wrapper is a single [`NonNull`] whose low bit selects the
-//! layout it points into. Cleared, the pointer addresses a [`Node`]: a
-//! vtable-pointer header followed by the erased value, in one allocation.
-//! Set, `ptr - 1` is the value pointer of an `Rc<ContainerNode<T>>`, and
-//! [`ContainerNode`]'s first field is the same header — so every operation,
-//! cloning and dropping included, dispatches through the vtable without
-//! inspecting the tag. Only [`Erased::as_container`] looks at it. `Node` is
-//! aligned past two bytes through its pointer header and `Rc` value pointers
-//! always are, so the tag can never collide with a real address.
+//! Each erased wrapper is a single [`NonNull`] pointing to either a boxed
+//! [`Node`] (a vtable-pointer header followed by the erased value) or an
+//! `Rc<ContainerNode<T>>` (whose first field is the same header). Every
+//! operation, cloning and dropping included, dispatches through the vtable.
 //!
 //! The vtable type is a parameter of the erased pointer. A
 //! [`Computed`](crate::Computed) is driven by a [`SignalVtable`]; a
-//! [`Binding`](crate::Binding) by a [`BindingVtable`], whose `set` entry is
-//! always present. A `BindingVtable` starts with its `SignalVtable`, so a
+//! [`Binding`](crate::Binding) by a [`BindingVtable`], whose `signal` entry is
+//! always first. A `BindingVtable` starts with its `SignalVtable`, so a
 //! binding becomes a computed by reading the same header as its prefix,
 //! without touching the block.
 //!
@@ -23,7 +18,7 @@
 //! produced, so no `&mut` can alias one.
 
 use alloc::{boxed::Box, rc::Rc};
-#[cfg(feature = "batch")]
+#[cfg(debug_assertions)]
 use core::cell::Cell;
 use core::{
     any::Any, cell::RefCell, fmt::Debug, marker::PhantomData, mem::MaybeUninit, ptr::NonNull,
@@ -33,19 +28,168 @@ use nami_core::observe::Origin;
 
 use crate::{
     CustomBinding, Signal, SignalIdentity,
-    watcher::{BoxWatcherGuard, Context, Watcher, WatcherManager},
+    watcher::{BoxWatcherGuard, Context, Metadata, Watcher, WatcherRegistry},
 };
 
 /// The first word of either erased layout: the address of the block's
 /// vtable, whose type the owning [`Erased`] knows.
 type Header = *const ();
 
-/// A pointer to an erased block with the tag cleared: it addresses the
-/// block's [`Header`].
+/// A pointer to an erased block: it addresses the block's [`Header`].
 type Block = *const Header;
 
 /// The callback an erased `with` runs exactly once.
 type Lend<'a, T> = &'a mut (dyn FnMut(&T) + 'a);
+
+/// The callback an erased in-place mutation runs exactly once.
+pub type Mutate<'a, T> = &'a mut (dyn FnMut(&mut T) + 'a);
+
+/// A watcher that borrows `&T` instead of taking an owned clone.
+pub type RefWatcher<T> = Rc<dyn Fn(&T, Metadata) + 'static>;
+
+/// Identifies a field path inside a binding's value.
+///
+/// Depth 0 (`&[]`) represents the whole value. Up to four nesting levels live
+/// inline so single-field and shallow nested projections do not allocate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldPath {
+    Inline { len: u8, fields: [usize; 4] },
+    Heap(Box<[usize]>),
+}
+
+impl FieldPath {
+    /// The empty path addressing the whole value.
+    pub(crate) const ROOT: Self = Self::Inline {
+        len: 0,
+        fields: [0; 4],
+    };
+
+    /// A path addressing one direct field.
+    pub(crate) const fn single(field: usize) -> Self {
+        Self::Inline {
+            len: 1,
+            fields: [field, 0, 0, 0],
+        }
+    }
+
+    /// Returns the field indices from outermost to innermost.
+    pub(crate) fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Inline { len, fields } => &fields[..usize::from(*len)],
+            Self::Heap(fields) => fields,
+        }
+    }
+
+    /// Returns `true` when this path addresses the whole value.
+    pub(crate) fn is_root(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    /// Prepends an outer field index onto this path.
+    pub(crate) fn prepend(&self, field: usize) -> Self {
+        match self {
+            Self::Inline { len, fields } if usize::from(*len) < 4 => {
+                let n = usize::from(*len);
+                let mut next = [0; 4];
+                next[0] = field;
+                next[1..=n].copy_from_slice(&fields[..n]);
+                Self::Inline {
+                    len: *len + 1,
+                    fields: next,
+                }
+            }
+            _ => {
+                let tail = self.as_slice();
+                let mut next = alloc::vec::Vec::with_capacity(tail.len() + 1);
+                next.push(field);
+                next.extend_from_slice(tail);
+                Self::Heap(next.into_boxed_slice())
+            }
+        }
+    }
+
+    /// Returns `true` when `self` and `other` overlap: either is a prefix of
+    /// the other (so writing one affects watching the other).
+    pub(crate) fn overlaps(&self, other: &[usize]) -> bool {
+        let a = self.as_slice();
+        a.starts_with(other) || other.starts_with(a)
+    }
+}
+
+/// Which field paths of a container were modified by a write or batch.
+#[derive(Clone, Debug)]
+pub enum ChangedFields {
+    /// Whole value changed (or untagged write).
+    All,
+    /// A single field path changed.
+    Path(FieldPath),
+    /// Multiple disjoint field paths changed inside a batch.
+    #[cfg(feature = "batch")]
+    Many(alloc::vec::Vec<FieldPath>),
+}
+
+impl ChangedFields {
+    fn from_path(path: FieldPath) -> Self {
+        if path.is_root() {
+            Self::All
+        } else {
+            Self::Path(path)
+        }
+    }
+
+    fn overlaps(&self, watched: &[usize]) -> bool {
+        match self {
+            Self::All => true,
+            Self::Path(path) => path.overlaps(watched),
+            #[cfg(feature = "batch")]
+            Self::Many(paths) => paths.iter().any(|path| path.overlaps(watched)),
+        }
+    }
+
+    #[cfg(feature = "batch")]
+    fn merge(&mut self, incoming: FieldPath) {
+        if matches!(self, Self::All) {
+            return;
+        }
+        if incoming.is_root() {
+            *self = Self::All;
+            return;
+        }
+        match self {
+            Self::All => {}
+            Self::Path(existing) => {
+                if existing.as_slice().starts_with(incoming.as_slice()) {
+                    *existing = incoming;
+                } else if !incoming.as_slice().starts_with(existing.as_slice()) {
+                    let prev = core::mem::replace(existing, FieldPath::ROOT);
+                    *self = Self::Many(alloc::vec![prev, incoming]);
+                }
+            }
+            Self::Many(paths) => {
+                if paths
+                    .iter()
+                    .any(|p| incoming.as_slice().starts_with(p.as_slice()))
+                {
+                    return;
+                }
+                paths.retain(|p| !p.as_slice().starts_with(incoming.as_slice()));
+                paths.push(incoming);
+            }
+        }
+    }
+}
+
+/// Internal extension of [`CustomBinding`] for field-aware lenses that forward
+/// in-place tagged mutations and borrowed per-field watchers without cloning
+/// sibling fields.
+pub trait FieldBinding: CustomBinding + Clone + 'static {
+    fn with_mut_field(&self, path: FieldPath, f: Mutate<'_, Self::Output>);
+    fn watch_ref_field(
+        &self,
+        path: FieldPath,
+        watcher: RefWatcher<Self::Output>,
+    ) -> BoxWatcherGuard;
+}
 
 /// A function table that drives an erased block.
 pub trait Vtable<T> {
@@ -64,8 +208,7 @@ pub struct SignalVtable<T> {
     watch: unsafe fn(Block, Watcher<T>) -> BoxWatcherGuard,
     /// [`Signal::identity`].
     identity: unsafe fn(Block) -> Option<SignalIdentity>,
-    /// Clones the block, returning an owned block — tag included — headed
-    /// by the same vtable.
+    /// Clones the block, returning an owned block headed by the same vtable.
     clone: unsafe fn(Block) -> NonNull<Header>,
     /// Releases the block's ownership: drops the value and frees the node,
     /// or releases one strong count of the container.
@@ -79,7 +222,7 @@ impl<T> Vtable<T> for SignalVtable<T> {
 }
 
 /// The operations of an erased binding: a [`SignalVtable`] prefix, then
-/// [`CustomBinding::set`].
+/// [`CustomBinding::set`] and the field-aware mutation/watch hooks.
 ///
 /// `#[repr(C)]` places `signal` at offset zero, so a pointer to a
 /// `BindingVtable<T>` is also a valid pointer to a `SignalVtable<T>`.
@@ -89,6 +232,10 @@ pub struct BindingVtable<T> {
     signal: SignalVtable<T>,
     /// [`CustomBinding::set`].
     set: unsafe fn(Block, T),
+    /// In-place (or snapshot-and-set fallback) mutation tagged with `FieldPath`.
+    with_mut_field: unsafe fn(Block, FieldPath, Mutate<'_, T>),
+    /// Borrowed-value watcher filtered to changes overlapping `FieldPath`.
+    watch_ref_field: unsafe fn(Block, FieldPath, RefWatcher<T>) -> BoxWatcherGuard,
 }
 
 impl<T> Vtable<T> for BindingVtable<T> {
@@ -98,15 +245,14 @@ impl<T> Vtable<T> for BindingVtable<T> {
 }
 
 /// The erased storage behind [`Binding`](crate::Binding) and
-/// [`Computed`](crate::Computed): one tagged pointer to a block driven by a
-/// `V`.
+/// [`Computed`](crate::Computed): one pointer to a block driven by a `V`.
 ///
 /// `!Send` and `!Sync` follow from `NonNull`, matching the boxed trait
 /// objects this replaces.
 pub struct Erased<T, V: Vtable<T>> {
-    /// A [`Node`] header pointer (tag cleared) or the tagged value pointer
-    /// of an `Rc<ContainerNode<T>>` (tag set). Either way the block's header
-    /// addresses a `V`, or a `#[repr(C)]` vtable whose first field is a `V`.
+    /// A [`Node`] header pointer or the value pointer of an
+    /// `Rc<ContainerNode<T>>`. Either way the block's header addresses a `V`,
+    /// or a `#[repr(C)]` vtable whose first field is a `V`.
     ptr: NonNull<Header>,
     /// Ownership, auto-trait and variance marker; see [`Marker`].
     _marker: Marker<T, V>,
@@ -127,21 +273,14 @@ pub type ErasedSignal<T> = Erased<T, SignalVtable<T>>;
 /// Storage of a [`Binding`](crate::Binding).
 pub type ErasedBinding<T> = Erased<T, BindingVtable<T>>;
 
-/// Tags the value pointer of an `Rc<ContainerNode<T>>`.
-fn tag(ptr: Block) -> NonNull<Header> {
-    let tagged = ptr.cast_mut().map_addr(|addr| addr | 1);
-    // SAFETY: setting the low bit of an address never yields zero.
-    unsafe { NonNull::new_unchecked(tagged) }
-}
-
 impl<T, V: Vtable<T>> Erased<T, V> {
     /// Adopts an owned erased block.
     ///
     /// # Safety
-    /// `ptr` must own one erased block — a [`Node`] when untagged, one
-    /// strong count of an `Rc<ContainerNode<T>>` when tagged — whose header
-    /// addresses a `'static` `V`, or a `'static` `#[repr(C)]` vtable whose
-    /// first field is a `V`, with entries written for that block.
+    /// `ptr` must own one erased block — a [`Node`] or one strong count of an
+    /// `Rc<ContainerNode<T>>` — whose header addresses a `'static` `V`, or a
+    /// `'static` `#[repr(C)]` vtable whose first field is a `V`, with entries
+    /// written for that block.
     const unsafe fn from_raw(ptr: NonNull<Header>) -> Self {
         Self {
             ptr,
@@ -149,18 +288,13 @@ impl<T, V: Vtable<T>> Erased<T, V> {
         }
     }
 
-    /// The block address with the tag bit cleared.
-    fn raw(&self) -> Block {
-        self.ptr.as_ptr().map_addr(|addr| addr & !1).cast_const()
-    }
-
-    /// Whether `ptr` carries the container tag.
-    fn tagged(&self) -> bool {
-        self.ptr.as_ptr().addr() & 1 != 0
+    /// The block address.
+    const fn raw(&self) -> Block {
+        self.ptr.as_ptr().cast_const()
     }
 
     /// The vtable heading the block.
-    fn vtable(&self) -> &V {
+    const fn vtable(&self) -> &V {
         // SAFETY: the block is live while `self` is, its first word is its
         // header, and the header addresses a `'static` `V` or a `#[repr(C)]`
         // vtable starting with a `V` (the invariant of `from_raw`).
@@ -205,16 +339,6 @@ impl<T, V: Vtable<T>> Erased<T, V> {
         // SAFETY: same liveness invariant as `snapshot`.
         unsafe { (self.ops().identity)(self.raw()) }
     }
-
-    /// The container storage behind this value, if it is one.
-    pub fn as_container(&self) -> Option<&ContainerNode<T>> {
-        if !self.tagged() {
-            return None;
-        }
-        // SAFETY: a tagged pointer addresses a live `ContainerNode<T>` whose
-        // `Rc` `self` holds a strong count of.
-        Some(unsafe { &*self.raw().cast::<ContainerNode<T>>() })
-    }
 }
 
 impl<T: 'static, V: Vtable<T> + 'static> Erased<T, V> {
@@ -251,20 +375,53 @@ impl<T: 'static> ErasedBinding<T> {
         unsafe { Self::node(value, &Node::<B>::BINDING_VTABLE) }
     }
 
-    /// Adopts `inner`, the `Rc` payload of a [`Container`], as tagged
-    /// storage.
+    /// Erases a field-aware [`FieldBinding`].
+    pub(crate) fn field_binding<B>(value: B) -> Self
+    where
+        B: FieldBinding<Output = T>,
+    {
+        // SAFETY: `Node::<B>::FIELD_BINDING_VTABLE` is monomorphized for `Node<B>`.
+        unsafe { Self::node(value, &Node::<B>::FIELD_BINDING_VTABLE) }
+    }
+
+    /// Adopts `inner`, the `Rc` payload of a [`Container`].
     pub fn container(inner: Rc<ContainerNode<T>>) -> Self {
-        let ptr = tag(Rc::into_raw(inner).cast::<Header>());
-        // SAFETY: `ptr` is a tagged `Rc<ContainerNode<T>>` value pointer
-        // owning the strong count `into_raw` released, and the node's header
-        // is `ContainerNode::<T>::VTABLE`, a `BindingVtable<T>`.
-        unsafe { Self::from_raw(ptr) }
+        let ptr = Rc::into_raw(inner).cast::<Header>().cast_mut();
+        // SAFETY: `Rc::into_raw` returns a non-null pointer owning one strong
+        // count of `ContainerNode<T>`, whose first field is `ContainerNode::<T>::VTABLE`.
+        unsafe { Self::from_raw(NonNull::new_unchecked(ptr)) }
     }
 
     /// Sets a new value.
     pub fn set(&self, value: T) {
         // SAFETY: same liveness invariant as `snapshot`.
         unsafe { (self.vtable().set)(self.raw(), value) }
+    }
+
+    /// Mutates the value in place (or via snapshot+set fallback), tagging the
+    /// notification with `path`.
+    pub(crate) fn with_mut_field<R>(&self, path: FieldPath, f: impl FnOnce(&mut T) -> R) -> R {
+        let mut f = Some(f);
+        let mut result = None;
+        // SAFETY: same liveness invariant as `snapshot`.
+        unsafe {
+            (self.vtable().with_mut_field)(self.raw(), path, &mut |value| {
+                if let Some(f) = f.take() {
+                    result = Some(f(value));
+                }
+            });
+        }
+        result.expect("`with_mut_field` must call its callback")
+    }
+
+    /// Registers a borrowed-value watcher filtered to changes overlapping `path`.
+    pub(crate) fn watch_ref_field(
+        &self,
+        path: FieldPath,
+        watcher: RefWatcher<T>,
+    ) -> BoxWatcherGuard {
+        // SAFETY: same liveness invariant as `snapshot`.
+        unsafe { (self.vtable().watch_ref_field)(self.raw(), path, watcher) }
     }
 
     /// Reinterprets the binding as read-only storage, without touching the
@@ -403,6 +560,8 @@ where
     const BINDING_VTABLE: BindingVtable<B::Output> = BindingVtable {
         signal: Self::SIGNAL_VTABLE,
         set: Self::erased_set,
+        with_mut_field: Self::erased_with_mut_field,
+        watch_ref_field: Self::erased_watch_ref_field,
     };
 
     /// # Safety
@@ -410,6 +569,87 @@ where
     unsafe fn erased_set(ptr: Block, value: B::Output) {
         // SAFETY: forwarded from the caller.
         unsafe { Self::this(ptr).value.set(value) }
+    }
+
+    /// # Safety
+    /// `ptr` must address a live `Node<B>`.
+    unsafe fn erased_with_mut_field(ptr: Block, _path: FieldPath, f: Mutate<'_, B::Output>) {
+        // SAFETY: forwarded from the caller.
+        let custom = unsafe { &Self::this(ptr).value };
+        let mut value = custom.snapshot();
+        f(&mut value);
+        custom.set(value);
+    }
+
+    /// # Safety
+    /// `ptr` must address a live `Node<B>`.
+    unsafe fn erased_watch_ref_field(
+        ptr: Block,
+        _path: FieldPath,
+        watcher: RefWatcher<B::Output>,
+    ) -> BoxWatcherGuard {
+        // SAFETY: forwarded from the caller.
+        let custom = unsafe { &Self::this(ptr).value };
+        Box::new(custom.watch(move |context| {
+            let (value, metadata) = context.into_parts();
+            watcher(&value, metadata);
+        }))
+    }
+}
+
+impl<B> Node<B>
+where
+    B: FieldBinding,
+{
+    /// The [`BindingVtable`] of a node storing a field-aware [`FieldBinding`].
+    const FIELD_BINDING_VTABLE: BindingVtable<B::Output> = BindingVtable {
+        signal: Self::SIGNAL_VTABLE,
+        set: Self::erased_set,
+        with_mut_field: Self::erased_field_with_mut,
+        watch_ref_field: Self::erased_field_watch_ref,
+    };
+
+    /// # Safety
+    /// `ptr` must address a live `Node<B>`.
+    unsafe fn erased_field_with_mut(ptr: Block, path: FieldPath, f: Mutate<'_, B::Output>) {
+        // SAFETY: forwarded from the caller.
+        unsafe { Self::this(ptr).value.with_mut_field(path, f) }
+    }
+
+    /// # Safety
+    /// `ptr` must address a live `Node<B>`.
+    unsafe fn erased_field_watch_ref(
+        ptr: Block,
+        path: FieldPath,
+        watcher: RefWatcher<B::Output>,
+    ) -> BoxWatcherGuard {
+        // SAFETY: forwarded from the caller.
+        unsafe { Self::this(ptr).value.watch_ref_field(path, watcher) }
+    }
+}
+
+/// Callback stored in [`ContainerNode::watchers`]: receives a shared `Rc<T>`
+/// snapshot plus the set of modified field paths.
+type ContainerWatcher<T> = dyn Fn(Context<Rc<T>>, &ChangedFields);
+
+/// Tracks an active [`ContainerNode::with_ref`] borrow in debug builds so
+/// writes inside `with_ref` warn even while notification rounds also share the
+/// `Rc<T>` snapshot.
+#[cfg(debug_assertions)]
+struct BorrowScope<'a>(&'a Cell<usize>);
+
+#[cfg(debug_assertions)]
+impl<'a> BorrowScope<'a> {
+    fn enter(depth: &'a Cell<usize>) -> Self {
+        depth.set(depth.get() + 1);
+        Self(depth)
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for BorrowScope<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
     }
 }
 
@@ -434,12 +674,15 @@ pub struct ContainerNode<T> {
     /// (a refcount bump, not the value), a write reuses it through
     /// `Rc::make_mut` or replaces it while a borrow is live.
     value: RefCell<Rc<T>>,
-    /// Manager for watchers that are interested in changes to the value.
-    watchers: WatcherManager<T>,
-    /// Set while the node sits in a batch's pending list; the batch's
-    /// flush — or its discard on unwind — clears it.
+    /// Registry for whole-value and per-field watchers.
+    watchers: WatcherRegistry<ContainerWatcher<T>>,
+    /// Active `with_ref` borrows in debug builds.
+    #[cfg(debug_assertions)]
+    borrows: Cell<usize>,
+    /// Set while the node sits in a batch's pending list; records which field
+    /// paths changed so the flush only wakes affected field watchers.
     #[cfg(feature = "batch")]
-    dirty: Cell<bool>,
+    dirty: RefCell<Option<ChangedFields>>,
 }
 
 impl<T> Debug for ContainerNode<T> {
@@ -462,11 +705,13 @@ impl<T: 'static + Clone> ContainerNode<T> {
         let node = Self {
             vtable: core::ptr::from_ref(&Self::VTABLE).cast(),
             value: RefCell::new(Rc::new(value)),
-            watchers: WatcherManager::with_origin(Origin::capture::<Container<T>>(
+            watchers: WatcherRegistry::with_origin(Origin::capture::<Container<T>>(
                 SignalIdentity::from_ptr(address),
             )),
+            #[cfg(debug_assertions)]
+            borrows: Cell::new(0),
             #[cfg(feature = "batch")]
-            dirty: Cell::new(false),
+            dirty: RefCell::new(None),
         };
         // SAFETY: `slot` was just allocated and has no other strong or weak
         // handle, so nothing else can observe the write; `as_ptr` carries
@@ -478,22 +723,23 @@ impl<T: 'static + Clone> ContainerNode<T> {
         }
     }
 
-    /// Stores `value`. While a `with_ref` borrow is live the stored `Rc` is
-    /// shared, so the new value gets fresh storage and the borrower keeps
-    /// reading the old one; otherwise the existing allocation is reused.
+    /// Stores `value`. While a `with_ref` borrow or notification round is live
+    /// the stored `Rc` is shared, so the new value gets fresh storage and the
+    /// reader keeps reading the old one; otherwise the existing allocation is
+    /// reused.
     fn store(&self, value: T) {
         let mut slot = self.value.borrow_mut();
         if let Some(current) = Rc::get_mut(&mut slot) {
             *current = value;
         } else {
             #[cfg(debug_assertions)]
-            Self::warn_if_shared(&slot);
+            self.warn_if_borrowed();
             *slot = Rc::new(value);
         }
     }
 
     /// Runs `f` on the stored value, copying it through [`Rc::make_mut`]
-    /// first when a `with_ref` borrow still shares it.
+    /// first when a `with_ref` borrow or notification round still shares it.
     ///
     /// The `RefCell` borrow is held while `f` runs, so a `set`, `snapshot`
     /// or `with_ref` nested inside `f` panics — the same as before the
@@ -501,16 +747,16 @@ impl<T: 'static + Clone> ContainerNode<T> {
     fn edit<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         let mut slot = self.value.borrow_mut();
         #[cfg(debug_assertions)]
-        Self::warn_if_shared(&slot);
+        self.warn_if_borrowed();
         f(Rc::make_mut(&mut slot))
     }
 
-    /// Warns, in debug builds, that `current` is shared: a `with_ref` borrow
-    /// of the value is still running, so the write leaves the borrower with
-    /// the old value and pays copy-on-write for its own storage.
+    /// Warns, in debug builds, when a `with_ref` borrow of the value is still
+    /// running, so the write leaves the borrower with the old value and pays
+    /// copy-on-write for its own storage.
     #[cfg(debug_assertions)]
-    fn warn_if_shared(current: &Rc<T>) {
-        if Rc::strong_count(current) > 1 {
+    fn warn_if_borrowed(&self) {
+        if self.borrows.get() > 0 {
             log::warn!(
                 "nami: a `Binding` was mutated while a `with_ref` borrow of its value \
                  was still live; the borrow keeps the old value and the write pays \
@@ -530,52 +776,62 @@ impl<T: 'static + Clone> ContainerNode<T> {
     /// inside `f` takes the copy-on-write path instead of panicking.
     fn with_ref<R>(&self, f: impl FnOnce(&T) -> R) -> R {
         let value = Rc::clone(&self.value.borrow());
+        #[cfg(debug_assertions)]
+        let _borrowing = BorrowScope::enter(&self.borrows);
         f(&value)
+    }
+
+    /// Delivers a notification for `path` — or, inside a batch, records `path`
+    /// so the flush notifies affected watchers once with the final value.
+    fn notify_changed(&self, path: FieldPath) {
+        if self.watchers.is_empty() {
+            return;
+        }
+        #[cfg(feature = "batch")]
+        if crate::batch::is_open() {
+            self.mark_dirty(path);
+            return;
+        }
+        let snapshot = Rc::clone(&self.value.borrow());
+        let changed = ChangedFields::from_path(path);
+        self.watchers.notify_with(
+            Context::new(snapshot, Metadata::new()),
+            move |watcher, ctx| {
+                watcher(ctx, &changed);
+            },
+        );
     }
 
     /// Sets a new value and notifies watchers — or, inside a batch, marks
     /// the node dirty so the flush notifies once with the final value.
     fn set(&self, value: T) {
-        if self.watchers.is_empty() {
-            // Nobody to tell: move the value in without cloning it.
-            self.store(value);
-            return;
-        }
-        #[cfg(feature = "batch")]
-        if crate::batch::is_open() {
-            // The write lands at once; only the notification is deferred.
-            self.store(value);
-            self.mark_dirty();
-            return;
-        }
-        self.store(value.clone());
-        self.watchers.notify_owned(Context::from(value));
+        self.store(value);
+        self.notify_changed(FieldPath::ROOT);
     }
 
-    /// Runs `f` on the stored value, then notifies watchers with a clone of
-    /// the updated value when any are registered.
-    pub fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+    /// Runs `f` on the stored value, then notifies watchers overlapping `path`.
+    fn with_mut_at<R>(&self, path: FieldPath, f: impl FnOnce(&mut T) -> R) -> R {
         let result = self.edit(f);
-        if self.watchers.is_empty() {
-            return result;
-        }
-        #[cfg(feature = "batch")]
-        if crate::batch::is_open() {
-            self.mark_dirty();
-            return result;
-        }
-        // Clone only for watchers, after releasing the borrow.
-        let updated = self.value.borrow().as_ref().clone();
-        self.watchers.notify_owned(Context::from(updated));
+        self.notify_changed(path);
         result
     }
 
     /// Registers the node in the open batch's pending list, once: writes
-    /// after the first find the mark already set and only update the
-    /// stored value.
+    /// after the first merge their `FieldPath` into the dirty set and only
+    /// update the stored value.
     #[cfg(feature = "batch")]
-    fn mark_dirty(&self) {
-        if self.dirty.replace(true) {
+    fn mark_dirty(&self, path: FieldPath) {
+        let first = {
+            let mut slot = self.dirty.borrow_mut();
+            if let Some(changed) = slot.as_mut() {
+                changed.merge(path);
+                false
+            } else {
+                *slot = Some(ChangedFields::from_path(path));
+                true
+            }
+        };
+        if !first {
             return;
         }
         // SAFETY: a `&ContainerNode` only ever comes from dereferencing a
@@ -595,9 +851,28 @@ impl<T: 'static + Clone> ContainerNode<T> {
         self.watch_shared(Rc::new(watcher))
     }
 
-    /// Registers a shared watcher on the registry.
+    /// Registers a shared whole-value watcher on the registry.
     fn watch_shared(&self, watcher: Watcher<T>) -> BoxWatcherGuard {
-        Box::new(self.watchers.insert_as_guard(watcher))
+        let callback: Rc<ContainerWatcher<T>> =
+            Rc::new(move |ctx: Context<Rc<T>>, _changed: &ChangedFields| {
+                let (value, metadata) = ctx.into_parts();
+                watcher(Context::new((*value).clone(), metadata));
+            });
+        Box::new(self.watchers.insert_as_guard(callback))
+    }
+
+    /// Registers a borrowed-value watcher filtered to notifications whose
+    /// modified fields overlap `path`.
+    fn watch_ref_at(&self, path: FieldPath, watcher: RefWatcher<T>) -> BoxWatcherGuard {
+        let callback: Rc<ContainerWatcher<T>> =
+            Rc::new(move |ctx: Context<Rc<T>>, changed: &ChangedFields| {
+                if !changed.overlaps(path.as_slice()) {
+                    return;
+                }
+                let (value, metadata) = ctx.into_parts();
+                watcher(&value, metadata);
+            });
+        Box::new(self.watchers.insert_as_guard(callback))
     }
 
     /// The node's [`BindingVtable`].
@@ -611,6 +886,8 @@ impl<T: 'static + Clone> ContainerNode<T> {
             drop: Self::erased_drop,
         },
         set: Self::erased_set,
+        with_mut_field: Self::erased_with_mut_field,
+        watch_ref_field: Self::erased_watch_ref_field,
     };
 
     /// The node at `ptr`.
@@ -664,15 +941,35 @@ impl<T: 'static + Clone> ContainerNode<T> {
         unsafe { Self::this(ptr).set(value) }
     }
 
-    /// Takes another strong count and returns it tagged.
+    /// # Safety
+    /// `ptr` must be the value pointer of a live `Rc<ContainerNode<T>>`.
+    unsafe fn erased_with_mut_field(ptr: Block, path: FieldPath, f: Mutate<'_, T>) {
+        // SAFETY: forwarded from the caller.
+        unsafe { Self::this(ptr).with_mut_at(path, f) };
+    }
+
+    /// # Safety
+    /// `ptr` must be the value pointer of a live `Rc<ContainerNode<T>>`.
+    unsafe fn erased_watch_ref_field(
+        ptr: Block,
+        path: FieldPath,
+        watcher: RefWatcher<T>,
+    ) -> BoxWatcherGuard {
+        // SAFETY: forwarded from the caller.
+        unsafe { Self::this(ptr).watch_ref_at(path, watcher) }
+    }
+
+    /// Takes another strong count and returns the node pointer.
     ///
     /// # Safety
     /// `ptr` must be the value pointer of a live `Rc<ContainerNode<T>>`.
     unsafe fn erased_clone(ptr: Block) -> NonNull<Header> {
         // SAFETY: `ptr` is a live `Rc` value pointer; the returned block
         // owns the count taken here.
-        unsafe { Rc::increment_strong_count(ptr.cast::<Self>()) };
-        tag(ptr)
+        unsafe {
+            Rc::increment_strong_count(ptr.cast::<Self>());
+            NonNull::new_unchecked(ptr.cast_mut())
+        }
     }
 
     /// # Safety
@@ -687,7 +984,7 @@ impl<T: 'static + Clone> ContainerNode<T> {
 #[cfg(feature = "batch")]
 impl<T: 'static + Clone> crate::batch::Flush for ContainerNode<T> {
     fn unmark(&self) {
-        self.dirty.set(false);
+        self.dirty.borrow_mut().take();
     }
 
     /// Delivers the one notification the batch coalesced this node's
@@ -695,12 +992,19 @@ impl<T: 'static + Clone> crate::batch::Flush for ContainerNode<T> {
     /// first, so a watcher that opens a fresh batch can register the node
     /// again.
     fn flush(&self) {
-        self.unmark();
+        let Some(changed) = self.dirty.borrow_mut().take() else {
+            return;
+        };
         if self.watchers.is_empty() {
             return;
         }
-        let value = self.value.borrow().as_ref().clone();
-        self.watchers.notify_owned(Context::from(value));
+        let snapshot = Rc::clone(&self.value.borrow());
+        self.watchers.notify_with(
+            Context::new(snapshot, Metadata::new()),
+            move |watcher, ctx| {
+                watcher(ctx, &changed);
+            },
+        );
     }
 }
 

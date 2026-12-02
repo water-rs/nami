@@ -181,21 +181,15 @@ fn derive_project_struct(
     });
 
     // Generate the projection logic
-    let field_projections = fields.named.iter().map(|field| {
+    let field_projections = fields.named.iter().enumerate().map(|(index, field)| {
         let field_name = &field.ident;
         quote! {
-            #field_name: {
-                let source = source.clone();
-                #krate::Binding::mapping(
-                    &source,
-                    |value| value.#field_name.clone(),
-                    move |binding, value| {
-                        binding.with_mut(|b| {
-                            b.#field_name = value;
-                        });
-                    },
-                )
-            }
+            #field_name: #krate::Binding::field(
+                source,
+                #index,
+                |value| &value.#field_name,
+                |value| &mut value.#field_name,
+            )
         }
     });
 
@@ -247,18 +241,12 @@ fn derive_project_tuple_struct(
         .map(|(index, _)| {
             let idx = syn::Index::from(index);
             quote! {
-                {
-                    let source = source.clone();
-                    #krate::Binding::mapping(
-                        &source,
-                        |value| value.#idx.clone(),
-                        move |binding, value| {
-                            binding.with_mut(|b| {
-                                b.#idx = value;
-                            });
-                        },
-                    )
-                }
+                #krate::Binding::field(
+                    source,
+                    #index,
+                    |value| &value.#idx,
+                    |value| &mut value.#idx,
+                )
             }
         })
         .collect();

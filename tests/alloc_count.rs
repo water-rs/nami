@@ -290,3 +290,37 @@ fn registering_a_watcher_costs_its_rc_plus_list_growth() {
         manager.cancel(id);
     }
 }
+
+#[test]
+fn projected_scalar_field_write_with_heavy_siblings_does_not_allocate() {
+    #[derive(Clone, nami::Project)]
+    struct Form {
+        name: String,
+        volume: f64,
+        items: Vec<String>,
+    }
+
+    let form: Binding<Form> = binding(Form {
+        name: String::from("settings"),
+        volume: 0.5,
+        items: vec![String::from("one"), String::from("two")],
+    });
+    let projected = form.project();
+    let _g_name = projected.name.watch(|_: Context<String>| {});
+    let _g_vol = projected.volume.watch(|_: Context<f64>| {});
+    let _g_items = projected.items.watch(|_: Context<Vec<String>>| {});
+
+    assert_eq!(allocations(|| projected.volume.set(0.75)), 0);
+    assert_eq!(
+        allocations(|| {
+            let _ = projected.volume.snapshot();
+        }),
+        0
+    );
+    assert_eq!(
+        allocations(|| {
+            let _ = projected.items.with_ref(Vec::len);
+        }),
+        0
+    );
+}
