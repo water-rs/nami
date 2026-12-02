@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0](https://github.com/water-rs/nami/compare/v0.13.0...v0.14.0) - 2026-12-02
+
+### Added
+
+- *(collection)* add StateList::bindings() identity-keyed element bindings
+- *(zip)* add flat n-ary SignalTuple::zip and extend FlattenMap to 14 elements
+- *(project)* per-field lenses with borrowed reads and field-filtered notifications
+- *(collection)* add CollectionExt::len_signal and is_empty_signal
+- *(collection)* add StateList::move_item and StateList::position
+- *(core)* implement constant Signal for core::ops range types
+- add the scan combinator for stateful once-per-change steps
+
+### Fixed
+
+- *(binding)* [**breaking**] make equal_to write through and remove condition and then
+- *(derive)* [**breaking**] preserve field visibility and resolve crate path in Project derive
+- [**breaking**] str_contains borrows its pattern instead of capturing its type
+- [**breaking**] derived signals no longer capture the receiver's lifetime
+- *(signal)* keep a Scan's upstream watch alive for as long as any watch
+
+### Other
+
+- *(collection)* [**breaking**] rename StateList to BindingList and StateListBindings to ElementBindings
+- *(collection)* cover detached, reidentified, and batch unwind paths for StateList::bindings
+- Merge remote-tracking branch 'origin/main' into feat/67-project-field-lens
+- Merge remote-tracking branch 'origin/main' into feat/67-project-field-lens
+- Merge remote-tracking branch 'origin/main' into feat/68-collection-len-signal
+- Merge remote-tracking branch 'origin/main' into feat/67-project-field-lens
+- Merge remote-tracking branch 'origin/main' into feat/68-collection-len-signal
+- Merge remote-tracking branch 'origin/main' into feat/68-collection-len-signal
+- Merge remote-tracking branch 'origin/main' into refactor/93-into-signal-static
+- *(signal)* [**breaking**] bound IntoSignal by 'static, provide into_computed, and remove IntoComputed
+- *(binding)* restore binding(impl Into<T>), Binding::container, and typed constructors
+- *(binding)* [**breaking**] replace container and typed constructors with Binding::new and typed binding()
+- Merge remote-tracking branch 'origin/main' into fix/69-binding-equal-to-writable
+- Merge remote-tracking branch 'origin/main' into feat/4370-project-visibility
+- *(collection)* [**breaking**] rename List to StateList
+- implement constant Signal for NonZero and 128-bit integers
+- Merge branch 'main' into drop-machete-unused-deps
+- replace the cargo-machete job with cargo::unused_dependencies
+- require rustc 1.100 for core::mem::DropGuard
+- [**breaking**] remove OnDrop in favor of core::mem::DropGuard
+- release from main and retire dev
+- drop the typos check
+
 ## [0.13.0](https://github.com/water-rs/nami/compare/v0.12.0...v0.13.0) - 2026-10-15
 
 ### Added
