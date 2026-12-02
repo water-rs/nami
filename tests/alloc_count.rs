@@ -146,10 +146,10 @@ fn registering_during_notify_takes_effect_next_round() {
 }
 
 /// A watched 1000-item list whose watcher reads every item it is given.
-fn watched_list() -> (nami::collection::StateList<nami::SelfId<u64>>, impl Sized) {
-    use nami::collection::{Collection, StateList};
+fn watched_list() -> (nami::collection::BindingList<nami::SelfId<u64>>, impl Sized) {
+    use nami::collection::{BindingList, Collection};
 
-    let mut list = StateList::new();
+    let mut list = BindingList::new();
     list.extend((0..1000).map(nami::SelfId::new));
     let guard = list.watch(.., move |items, change| {
         assert!(!change.is_empty());
@@ -333,8 +333,8 @@ fn projected_scalar_field_write_with_heavy_siblings_does_not_allocate() {
 }
 
 #[test]
-fn statelist_bindings_projected_scalar_write_does_not_allocate() {
-    use nami::collection::{Collection, StateList};
+fn element_bindings_projected_scalar_write_does_not_allocate() {
+    use nami::collection::{BindingList, Collection};
 
     #[derive(Clone, nami::Project)]
     struct Row {
@@ -349,7 +349,7 @@ fn statelist_bindings_projected_scalar_write_does_not_allocate() {
         }
     }
 
-    let rows: StateList<Row> = (0..100)
+    let rows: BindingList<Row> = (0..100)
         .map(|id| Row {
             id,
             title: format!("row-{id}"),

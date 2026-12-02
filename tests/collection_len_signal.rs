@@ -4,7 +4,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use nami::{
     CollectionExt, SelfId, Signal, binding,
-    collection::{AnyCollection, SignalCollection, StateList},
+    collection::{AnyCollection, BindingList, SignalCollection},
 };
 
 type Seen<T> = Rc<RefCell<Vec<T>>>;
@@ -22,8 +22,8 @@ where
 }
 
 #[test]
-fn state_list_len_and_is_empty_signals_track_insertions_removals_and_replacements() {
-    let mut list: StateList<SelfId<i32>> = StateList::new();
+fn binding_list_len_and_is_empty_signals_track_insertions_removals_and_replacements() {
+    let mut list: BindingList<SelfId<i32>> = BindingList::new();
     let len = list.len_signal();
     let is_empty = list.is_empty_signal();
 
