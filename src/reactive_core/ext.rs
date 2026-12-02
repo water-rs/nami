@@ -45,6 +45,10 @@ pub trait SignalExt: Signal {
     }
 
     /// Combines this signal with another signal into a tuple.
+    ///
+    /// To combine 2 to 14 signals into a flat tuple without nesting, call
+    /// [`SignalTuple::zip`](crate::SignalTuple::zip) on a tuple of signals or
+    /// signal references, e.g. `(&a, &b, &c, &d).zip().map(|(a, b, c, d)| ...)`.
     #[track_caller]
     fn zip<B>(&self, b: &B) -> Zip<Self, B>
     where
