@@ -17,13 +17,17 @@ pub use diff::{diff, has_duplicate_ids};
 pub use crate::id::{Identifiable, IdentifiableExt, SelfId, UseId};
 
 use core::{
+    cell::Cell,
     fmt,
     ops::{Bound, Range, RangeBounds},
 };
 
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
 
-use crate::watcher::{Context, WatcherGuard};
+use crate::{
+    Signal,
+    watcher::{Context, WatcherGuard},
+};
 
 /// The id type of the items of collection `C`; same as [`Collection::Id`].
 pub type ItemId<C> = <C as Collection>::Id;
@@ -453,4 +457,122 @@ pub fn resolve_range(start: Bound<usize>, end: Bound<usize>, len: usize) -> Rang
     }
     .min(end);
     start..end
+}
+
+fn watch_collection_metric<C, T>(
+    collection: &C,
+    initial: T,
+    metric: fn(&[C::Item]) -> T,
+    watcher: impl Fn(Context<T>) + 'static,
+) -> C::Guard
+where
+    C: Collection,
+    T: Copy + PartialEq + 'static,
+{
+    let prev = Cell::new(initial);
+    collection.watch(.., move |ctx, _change| {
+        let next = metric(ctx.value());
+        if next == prev.get() {
+            return;
+        }
+        prev.set(next);
+        watcher(ctx.map(metric));
+    })
+}
+
+/// A signal producing the item count of a [`Collection`].
+///
+/// Returned by [`CollectionExt::len_signal`]. Notifies watchers only when the
+/// collection's length changes.
+#[derive(Debug, Clone)]
+pub struct CollectionLenSignal<C>(C);
+
+impl<C: Collection + Clone> Signal for CollectionLenSignal<C> {
+    type Output = usize;
+    type Guard = C::Guard;
+
+    fn snapshot(&self) -> Self::Output {
+        self.0.count()
+    }
+
+    fn watch(&self, watcher: impl Fn(Context<Self::Output>) + 'static) -> Self::Guard {
+        watch_collection_metric(&self.0, self.0.count(), <[C::Item]>::len, watcher)
+    }
+}
+
+/// A signal producing whether a [`Collection`] is empty.
+///
+/// Returned by [`CollectionExt::is_empty_signal`]. Notifies watchers only when
+/// emptiness changes.
+#[derive(Debug, Clone)]
+pub struct CollectionIsEmptySignal<C>(C);
+
+impl<C: Collection + Clone> Signal for CollectionIsEmptySignal<C> {
+    type Output = bool;
+    type Guard = C::Guard;
+
+    fn snapshot(&self) -> Self::Output {
+        self.0.count() == 0
+    }
+
+    fn watch(&self, watcher: impl Fn(Context<Self::Output>) + 'static) -> Self::Guard {
+        watch_collection_metric(&self.0, self.0.count() == 0, <[C::Item]>::is_empty, watcher)
+    }
+}
+
+/// Extension methods for observable [`Collection`] types.
+pub trait CollectionExt: Collection + Clone {
+    /// Returns a signal producing the number of items in this collection.
+    ///
+    /// Watchers are notified only when the length changes.
+    #[must_use]
+    fn len_signal(&self) -> CollectionLenSignal<Self> {
+        CollectionLenSignal(self.clone())
+    }
+
+    /// Returns a signal producing `true` when this collection contains no items.
+    ///
+    /// Watchers are notified only when emptiness changes.
+    #[must_use]
+    fn is_empty_signal(&self) -> CollectionIsEmptySignal<Self> {
+        CollectionIsEmptySignal(self.clone())
+    }
+}
+
+impl<C: Collection + Clone> CollectionExt for C {}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{rc::Rc, vec};
+
+    use crate::{SelfId, Signal};
+
+    use super::CollectionExt;
+
+    #[test]
+    fn static_collections_expose_len_and_is_empty_signals() {
+        let empty_arr: [i32; 0] = [];
+        let empty_len = empty_arr.len_signal();
+        let empty_flag = empty_arr.is_empty_signal();
+        assert_eq!(empty_len.snapshot(), 0);
+        assert!(empty_flag.snapshot());
+        let () = empty_len.watch(|_| unreachable!("static array never notifies"));
+        let () = empty_flag.watch(|_| unreachable!("static array never notifies"));
+
+        let slice: &'static [&str] = &["a", "b", "c"];
+        assert_eq!(slice.len_signal().snapshot(), 3);
+        assert!(!slice.is_empty_signal().snapshot());
+
+        let vec = vec![SelfId::new(1), SelfId::new(2)];
+        assert_eq!(vec.len_signal().snapshot(), 2);
+        assert!(!vec.is_empty_signal().snapshot());
+
+        let rc_slice: Rc<[u8]> = Rc::from([10_u8, 20, 30, 40]);
+        assert_eq!(rc_slice.len_signal().snapshot(), 4);
+        assert!(!rc_slice.is_empty_signal().snapshot());
+
+        let boxed_slice: alloc::boxed::Box<[u8]> = alloc::boxed::Box::from([7_u8]);
+        assert_eq!(boxed_slice.len_signal().snapshot(), 1);
+        assert!(!boxed_slice.is_empty_signal().snapshot());
+    }
 }
