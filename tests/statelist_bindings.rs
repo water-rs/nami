@@ -376,5 +376,112 @@ fn batched_element_and_structural_edits_coalesce() {
             CollectionChange::removed(2..3),
         ]
     );
+
+    // Editing a row and then removing it in the same batch flushes cleanly from detached state.
+    let b2 = bindings.get_item(0).expect("id 2");
+    let (b2_seen, _g_b2) = record_signal(&b2);
+    nami::batch(|| {
+        b2.project().title.set_from("about-to-remove");
+        let _ = rows.remove(0);
+    });
+    assert_eq!(b2_seen.borrow().len(), 1);
+    assert_eq!(b2_seen.borrow()[0].title, "about-to-remove");
+
+    // Panicking batch unwinds and calls `ElementSlot::unmark` cleanly.
+    let b3 = bindings.get_item(0).expect("id 3");
+    let (b3_seen, _g_b3) = record_signal(&b3);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        nami::batch(|| {
+            b3.project().done.set(true);
+            panic!("discard batch");
+        });
+    }));
+    assert!(panicked.is_err());
+    assert!(b3_seen.borrow().is_empty());
+    assert!(b3.snapshot().done);
+    // Subsequent write still notifies after unwind.
+    b3.project().done.set(false);
+    assert_eq!(b3_seen.borrow().len(), 1);
+    assert!(!b3_seen.borrow()[0].done);
+
     let _ = Edit::Remove(0..1);
+}
+
+#[test]
+fn whole_element_watch_set_reidentify_pop_extend_and_detached_snapshot() {
+    let clones = Rc::new(AtomicUsize::new(0));
+    let mut rows = StateList::from(vec![
+        todo(1, "a", false, &clones),
+        todo(2, "b", false, &clones),
+        todo(3, "c", false, &clones),
+    ]);
+    let bindings = rows.bindings();
+    let bindings_clone = bindings.clone();
+    assert!(!bindings_clone.is_empty());
+    assert!(format!("{bindings_clone:?}").contains("StateListBindings"));
+
+    let b1 = bindings.get_item(0).expect("id 1");
+    let b1_clone = b1.clone();
+    let b2 = bindings.get_item(1).expect("id 2");
+    let b3 = bindings.get_item(2).expect("id 3");
+
+    let (bindings_changes, guard) = record_changes(&bindings);
+    assert!(format!("{guard:?}").contains("StateListBindingsGuard"));
+    let (whole1, _gw1) = record_signal(&b1);
+    let (whole2, _gw2) = record_signal(&b2);
+
+    // Whole-element `set` with same id notifies whole-element watcher, no structural change.
+    b1_clone.set(todo(1, "a1", true, &clones));
+    assert_eq!(whole1.borrow().len(), 1);
+    assert_eq!(whole1.borrow()[0].title, "a1");
+    assert!(whole2.borrow().is_empty());
+    assert!(bindings_changes.borrow().is_empty());
+    assert_eq!(b1.snapshot().title, "a1");
+
+    // `pop` detaches id 3 cleanly; `snapshot` and `set` work on detached element.
+    let popped = rows.pop().expect("popped id 3");
+    assert_eq!(popped.id, 3);
+    assert_eq!(b3.snapshot().title, "c");
+    b3.set(todo(3, "c-detached", true, &clones));
+    assert_eq!(b3.snapshot().title, "c-detached");
+
+    // `extend` reattaches detached id 3 and notifies its watcher.
+    let (whole3, _gw3) = record_signal(&b3);
+    rows.extend([todo(3, "c-back", false, &clones)]);
+    assert_eq!(whole3.borrow().len(), 1);
+    assert_eq!(whole3.borrow()[0].title, "c-back");
+
+    // Direct `set` with a different id detaches old id 2 and emits reidentified change.
+    let _ = rows.set(1, todo(20, "twenty", false, &clones));
+    assert_eq!(b2.snapshot().title, "b");
+
+    // Direct `update` changing id detaches old id 20.
+    let b20 = bindings.get_item(1).expect("id 20");
+    rows.update(1, |item| item.id = 21);
+    assert_eq!(b20.snapshot().id, 21);
+
+    // Whole-element `set` via binding changing id emits reidentified change and detaches.
+    let b21 = bindings.get_item(1).expect("id 21");
+    b21.set(todo(22, "twenty-two", true, &clones));
+    assert_eq!(rows.id(1), Some(22));
+    assert_eq!(b21.snapshot().title, "twenty-two");
+
+    // `clear` detaches via zero-clone `Slice`; writing through it converts to owned cleanly.
+    let b22 = bindings.get_item(1).expect("id 22");
+    rows.clear();
+    assert_eq!(b22.snapshot().title, "twenty-two");
+    b22.project().title.set_from("after-clear");
+    assert_eq!(b22.snapshot().title, "after-clear");
+
+    // `replace` reattaches id 22 and removes id 99 cleanly.
+    let _ = rows.replace(vec![
+        todo(22, "replaced-22", false, &clones),
+        todo(99, "ninety-nine", false, &clones),
+    ]);
+    assert_eq!(b22.snapshot().title, "replaced-22");
+    let b99 = bindings.get_item(1).expect("id 99");
+    let _ = rows.replace(vec![todo(22, "replaced-22", false, &clones)]);
+    assert_eq!(b99.snapshot().title, "ninety-nine");
+
+    drop(guard);
 }
