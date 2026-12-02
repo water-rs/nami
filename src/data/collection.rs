@@ -253,6 +253,17 @@ impl<T: Identifiable + 'static> StateList<T> {
         self.state.items.borrow().as_slice().get(index).map(T::id)
     }
 
+    /// Returns the index of the first item whose id equals `id`, without
+    /// cloning items.
+    #[must_use]
+    pub fn position(&self, id: &T::Id) -> Option<usize> {
+        self.state
+            .items
+            .borrow()
+            .iter()
+            .position(|item| item.id() == *id)
+    }
+
     /// Calls `f` with the current items, without cloning them.
     ///
     /// The list must not be mutated from inside `f`.
@@ -374,6 +385,43 @@ impl<T: Identifiable + 'static> StateList<T> {
         let removed = self.edit(|items| items.remove(index));
         self.notify(CollectionChange::removed(index..index + 1));
         removed
+    }
+
+    /// Moves the element at `from` to `to`, shifting the elements between them.
+    ///
+    /// Emits a single [`CollectionChange::moved`] edit. When `from == to`, the
+    /// list is unchanged and no notification is sent.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `from` or `to` is out of bounds.
+    ///
+    /// Do not call this from inside a watcher of the same list (through a
+    /// clone): see [the note on reentrancy](StateList#reentrant-mutation).
+    pub fn move_item(&mut self, from: usize, to: usize)
+    where
+        T: Clone,
+    {
+        let len = self.len();
+        assert!(
+            from < len,
+            "move_item source index (is {from}) should be < len (is {len})"
+        );
+        assert!(
+            to < len,
+            "move_item destination index (is {to}) should be < len (is {len})"
+        );
+        if from == to {
+            return;
+        }
+        self.edit(|items| {
+            if from < to {
+                items[from..=to].rotate_left(1);
+            } else {
+                items[to..=from].rotate_right(1);
+            }
+        });
+        self.notify(CollectionChange::moved(from, to));
     }
 
     /// Replaces the element at `index`, returning the previous item.
@@ -1686,5 +1734,118 @@ mod tests {
             guard.set_range(1..2);
         }
         check(&vals([0, 1, 2]));
+    }
+
+    #[test]
+    fn move_item_reorders_and_emits_single_move() {
+        let mut list = rows(vec![row(1, "a"), row(2, "b"), row(3, "c"), row(4, "d")]);
+        let (changes, _guard) = record(&list);
+
+        // Move forward.
+        list.move_item(1, 3);
+        assert_eq!(
+            list.snapshot(),
+            vec![row(1, "a"), row(3, "c"), row(4, "d"), row(2, "b")]
+        );
+
+        // Move backward.
+        list.move_item(3, 0);
+        assert_eq!(
+            list.snapshot(),
+            vec![row(2, "b"), row(1, "a"), row(3, "c"), row(4, "d")]
+        );
+
+        // No-op move emits nothing.
+        list.move_item(2, 2);
+        assert_eq!(
+            list.snapshot(),
+            vec![row(2, "b"), row(1, "a"), row(3, "c"), row(4, "d")]
+        );
+
+        assert_eq!(
+            changes.borrow()[..],
+            [CollectionChange::moved(1, 3), CollectionChange::moved(3, 0)][..]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "move_item source index")]
+    fn move_item_panics_when_from_out_of_bounds() {
+        let mut list = StateList::from(vals([1, 2]));
+        list.move_item(2, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "move_item destination index")]
+    fn move_item_panics_when_to_out_of_bounds() {
+        let mut list = StateList::from(vals([1, 2]));
+        list.move_item(0, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "move_item source index")]
+    fn move_item_panics_when_equal_indices_out_of_bounds() {
+        let mut list = StateList::from(vals([1, 2]));
+        list.move_item(2, 2);
+    }
+
+    #[test]
+    fn move_item_reentrant_preserves_order_and_snapshot() {
+        let mut list = StateList::from(vals([1, 2, 3]));
+        let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+        let _guard = list.watch(.., {
+            let seen = seen.clone();
+            let handle = list.clone();
+            move |items: Context<&[SelfId<i32>]>, change: &CollectionChange| {
+                let values: Vec<i32> = items.value().iter().map(|v| **v).collect();
+                let reenter = values == [2, 3, 1];
+                seen.borrow_mut().push((values, change.clone()));
+                if reenter {
+                    let mut handle = handle.clone();
+                    handle.move_item(2, 0);
+                    assert_eq!(*items.value(), vals([2, 3, 1]));
+                }
+            }
+        });
+
+        list.move_item(0, 2);
+
+        assert_eq!(values(&list), vec![1, 2, 3]);
+        assert_eq!(
+            *seen.borrow(),
+            [
+                (vec![2, 3, 1], CollectionChange::moved(0, 2)),
+                (vec![1, 2, 3], CollectionChange::moved(2, 0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn position_finds_by_id_without_cloning() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        static CLONES: AtomicUsize = AtomicUsize::new(0);
+
+        struct Counted(u32);
+        impl Clone for Counted {
+            fn clone(&self) -> Self {
+                CLONES.fetch_add(1, Ordering::Relaxed);
+                Self(self.0)
+            }
+        }
+        impl Identifiable for Counted {
+            type Id = u32;
+            fn id(&self) -> u32 {
+                self.0
+            }
+        }
+
+        let list = StateList::from(vec![Counted(10), Counted(20), Counted(30), Counted(20)]);
+        let before = CLONES.load(Ordering::Relaxed);
+        assert_eq!(list.position(&10), Some(0));
+        assert_eq!(list.position(&20), Some(1));
+        assert_eq!(list.position(&30), Some(2));
+        assert_eq!(list.position(&99), None);
+        assert_eq!(CLONES.load(Ordering::Relaxed), before);
     }
 }
