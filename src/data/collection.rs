@@ -75,20 +75,29 @@
 //! Changes always use collection-wide indices.
 
 use core::{
+    any::Any,
     cell::{Cell, RefCell},
     fmt,
     ops::{Bound, Range, RangeBounds},
 };
 pub use nami_core::collection::*;
 
-use alloc::{rc::Rc, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::BTreeMap,
+    rc::{Rc, Weak},
+    vec::Vec,
+};
 use nami_core::{
-    SignalIdentity,
+    CustomBinding, SignalIdentity,
     observe::Origin,
-    watcher::{Context, Metadata, RegistryGuard, WatcherGuard, WatcherRegistry},
+    watcher::{BoxWatcherGuard, Context, Metadata, RegistryGuard, WatcherGuard, WatcherRegistry},
 };
 
-use crate::Signal;
+use crate::{
+    Binding, Signal,
+    reactive_core::erased::{ChangedFields, FieldBinding, FieldPath, Mutate, RefWatcher},
+};
 
 /// The callback a [`StateList`] stores per watcher: the whole snapshot plus the
 /// change. Each registration slices the snapshot to its own range.
@@ -134,6 +143,10 @@ pub struct StateList<T> {
 struct StateListInner<T> {
     items: RefCell<Rc<Vec<T>>>,
     watchers: WatcherRegistry<StateListWatcher<T>>,
+    /// Per-element binding slots keyed by `T::Id`, allocated lazily on the
+    /// first [`StateList::bindings`] element access. Stored behind `Any` so
+    /// `StateList<T>` itself requires no `Identifiable` bound.
+    slots: RefCell<Option<Box<dyn Any>>>,
     /// `Some` while a batch holds back this list's notifications — also
     /// the mark that the list already sits in the batch's pending list.
     #[cfg(feature = "batch")]
@@ -217,6 +230,7 @@ impl<T: Identifiable + 'static> StateList<T> {
                 StateListInner {
                     items: RefCell::new(Rc::new(items)),
                     watchers: WatcherRegistry::with_origin(origin),
+                    slots: RefCell::new(None),
                     #[cfg(feature = "batch")]
                     batched: RefCell::new(None),
                     #[cfg(debug_assertions)]
@@ -306,6 +320,26 @@ impl<T: Identifiable + 'static> StateList<T> {
         self.snapshot().into_iter()
     }
 
+    /// Returns a reactive collection of per-element two-way [`Binding<T>`]s
+    /// tracked by [`Identifiable::Id`].
+    ///
+    /// Reading a yielded binding borrows directly from the list without cloning
+    /// sibling items; writing mutates that element in place and notifies only
+    /// that element's watchers (and field-filtered projections created via
+    /// [`Binding::project`](crate::Binding::project)) without emitting a
+    /// structural change on `bindings()` or rebuilding sibling rows.
+    ///
+    /// Structural edits on the list (`push`, `insert`, `remove`, `move_item`,
+    /// `retain`, `clear`, `sort`, `replace`) propagate through `bindings()`
+    /// with stable element identities.
+    #[must_use]
+    pub fn bindings(&self) -> StateListBindings<T>
+    where
+        T: Clone,
+    {
+        StateListBindings { list: self.clone() }
+    }
+
     /// Adds an element to the end of the list.
     ///
     /// Do not call this from inside a watcher of the same list (through a
@@ -318,6 +352,7 @@ impl<T: Identifiable + 'static> StateList<T> {
             items.push(value);
             items.len() - 1
         });
+        self.state.on_inserted_range(index..index + 1);
         self.notify(CollectionChange::inserted(index..index + 1));
     }
 
@@ -334,6 +369,7 @@ impl<T: Identifiable + 'static> StateList<T> {
             items.extend(values);
             start..items.len()
         });
+        self.state.on_inserted_range(range.clone());
         self.notify(CollectionChange::inserted(range));
     }
 
@@ -347,7 +383,8 @@ impl<T: Identifiable + 'static> StateList<T> {
         T: Clone,
     {
         let (popped, index) = self.edit(|items| (items.pop(), items.len()));
-        if popped.is_some() {
+        if let Some(ref item) = popped {
+            self.state.detach_if_absent(item);
             self.notify(CollectionChange::removed(index..index + 1));
         }
         popped
@@ -366,6 +403,7 @@ impl<T: Identifiable + 'static> StateList<T> {
         T: Clone,
     {
         self.edit(|items| items.insert(index, value));
+        self.state.on_inserted_range(index..index + 1);
         self.notify(CollectionChange::inserted(index..index + 1));
     }
 
@@ -383,6 +421,7 @@ impl<T: Identifiable + 'static> StateList<T> {
         T: Clone,
     {
         let removed = self.edit(|items| items.remove(index));
+        self.state.detach_if_absent(&removed);
         self.notify(CollectionChange::removed(index..index + 1));
         removed
     }
@@ -443,11 +482,27 @@ impl<T: Identifiable + 'static> StateList<T> {
         T: Clone,
     {
         let watched = !self.state.watchers.is_empty();
-        let (previous, change) = self.edit(|items| {
+        let has_slots = self.state.has_slots();
+        let (previous, same_id, change) = self.edit(|items| {
             let previous = core::mem::replace(&mut items[index], value);
-            let change = watched.then(|| Self::change_at(index, &previous, &items[index]));
-            (previous, change)
+            let same_id = (watched || has_slots).then(|| previous.id() == items[index].id());
+            let change = watched.then(|| {
+                if same_id.unwrap_or(false) {
+                    CollectionChange::updated(index..index + 1)
+                } else {
+                    Self::reidentified(index)
+                }
+            });
+            (previous, same_id, change)
         });
+        if has_slots {
+            if same_id.unwrap_or(false) {
+                self.state.notify_slot_at(index);
+            } else {
+                self.state.detach_if_absent(&previous);
+                self.state.on_inserted_range(index..index + 1);
+            }
+        }
         if let Some(change) = change {
             self.notify(change);
         }
@@ -472,18 +527,36 @@ impl<T: Identifiable + 'static> StateList<T> {
         T: Clone,
     {
         let watched = !self.state.watchers.is_empty();
-        let change = self.edit(|items| {
+        let has_slots = self.state.has_slots();
+        let (before_id, same_id, detached_fallback, change) = self.edit(|items| {
             let item = &mut items[index];
-            let before = watched.then(|| item.id());
+            let before = (watched || has_slots).then(|| item.id());
             f(item);
-            before.map(|before| {
-                if before == item.id() {
+            let same_id = before.as_ref().map(|before| *before == item.id());
+            let detached_fallback = if has_slots && same_id == Some(false) {
+                Some(item.clone())
+            } else {
+                None
+            };
+            let change = watched.then(|| {
+                if same_id.unwrap_or(false) {
                     CollectionChange::updated(index..index + 1)
                 } else {
                     Self::reidentified(index)
                 }
-            })
+            });
+            (before, same_id, detached_fallback, change)
         });
+        if has_slots {
+            if same_id.unwrap_or(false) {
+                self.state.notify_slot_at(index);
+            } else {
+                if let (Some(before_id), Some(fallback)) = (before_id, detached_fallback) {
+                    self.state.detach_id_if_absent(&before_id, fallback);
+                }
+                self.state.on_inserted_range(index..index + 1);
+            }
+        }
         if let Some(change) = change {
             self.notify(change);
         }
@@ -498,19 +571,29 @@ impl<T: Identifiable + 'static> StateList<T> {
         T: Clone,
     {
         let watched = !self.state.watchers.is_empty();
-        let removed = self.edit(|items| {
+        let has_slots = self.state.has_slots();
+        let (removed, detached) = self.edit(|items| {
             let mut index = 0;
             let mut removed = Vec::new();
+            let mut detached = Vec::new();
             items.retain(|item| {
                 let kept = keep(item);
-                if !kept && watched {
-                    removed.push(Edit::Remove(index..index + 1));
+                if !kept {
+                    if watched {
+                        removed.push(Edit::Remove(index..index + 1));
+                    }
+                    if has_slots && self.state.live_slot(&item.id()).is_some() {
+                        detached.push(item.clone());
+                    }
                 }
                 index += 1;
                 kept
             });
-            removed
+            (removed, detached)
         });
+        for item in &detached {
+            self.state.detach_if_absent(item);
+        }
         self.notify(CollectionChange::from_edits(removed));
     }
 
@@ -526,7 +609,8 @@ impl<T: Identifiable + 'static> StateList<T> {
         #[cfg(debug_assertions)]
         self.warn_if_reentrant();
         // Drop the items outright instead of copying a shared snapshot first.
-        *self.state.items.borrow_mut() = Rc::new(Vec::new());
+        let previous = core::mem::replace(&mut *self.state.items.borrow_mut(), Rc::new(Vec::new()));
+        self.state.detach_all_from(&previous);
         self.notify(CollectionChange::removed(0..len));
     }
 
@@ -617,14 +701,33 @@ impl<T: Identifiable + 'static> StateList<T> {
                 Rc::unwrap_or_clone(shared)
             }
         };
-        if !self.state.watchers.is_empty() {
+        let watched = !self.state.watchers.is_empty();
+        let has_slots = self.state.has_slots();
+        if watched || has_slots {
             let change = {
                 let current = self.state.items.borrow();
                 #[cfg(debug_assertions)]
                 warn_on_duplicates(&current);
                 diff(&previous, &current, |_, item| item.id(), PartialEq::eq)
             };
-            self.notify_with_metadata(change, metadata);
+            if has_slots {
+                for range in change.removals() {
+                    for item in &previous[range] {
+                        self.state.detach_if_absent(item);
+                    }
+                }
+                for range in change.insertions() {
+                    self.state.on_inserted_range(range);
+                }
+                for range in change.updates() {
+                    for index in range {
+                        self.state.notify_slot_at(index);
+                    }
+                }
+            }
+            if watched {
+                self.notify_with_metadata(change, metadata);
+            }
         }
         previous
     }
@@ -640,15 +743,6 @@ impl<T: Identifiable + 'static> StateList<T> {
         self.warn_if_reentrant();
         let mut items = self.state.items.borrow_mut();
         f(Rc::make_mut(&mut items))
-    }
-
-    /// The change for replacing `old` by `new` at `index`.
-    fn change_at(index: usize, old: &T, new: &T) -> CollectionChange {
-        if old.id() == new.id() {
-            CollectionChange::updated(index..index + 1)
-        } else {
-            Self::reidentified(index)
-        }
     }
 
     /// The item at `index` was replaced by one with a different id.
@@ -914,6 +1008,613 @@ impl<T: Identifiable + Clone + 'static> Collection for StateList<T> {
         StateListGuard {
             registration: self.state.watchers.insert_as_guard(callback),
             range,
+        }
+    }
+}
+
+impl<T: Identifiable + 'static> StateListInner<T> {
+    fn has_slots(&self) -> bool {
+        self.slots.borrow().as_ref().is_some_and(|boxed| {
+            boxed
+                .downcast_ref::<BTreeMap<T::Id, Weak<ElementSlot<T>>>>()
+                .is_some_and(|map| !map.is_empty())
+        })
+    }
+
+    fn live_slot(&self, id: &T::Id) -> Option<Rc<ElementSlot<T>>> {
+        let slots = self.slots.borrow();
+        let map = slots
+            .as_ref()?
+            .downcast_ref::<BTreeMap<T::Id, Weak<ElementSlot<T>>>>()?;
+        map.get(id).and_then(Weak::upgrade)
+    }
+
+    fn detach_all_from(&self, previous: &Rc<Vec<T>>) {
+        if !self.has_slots() {
+            return;
+        }
+        let live: Vec<Rc<ElementSlot<T>>> = {
+            let slots = self.slots.borrow();
+            let Some(map) = slots
+                .as_ref()
+                .and_then(|any| any.downcast_ref::<BTreeMap<T::Id, Weak<ElementSlot<T>>>>())
+            else {
+                return;
+            };
+            map.values().filter_map(Weak::upgrade).collect()
+        };
+        for slot in live {
+            if slot.detached.borrow().is_none()
+                && let Some(index) = slot.locate(previous)
+            {
+                *slot.detached.borrow_mut() = Some(DetachedItem::Slice {
+                    items: Rc::clone(previous),
+                    index,
+                });
+            }
+        }
+    }
+}
+
+impl<T: Identifiable + Clone + 'static> StateListInner<T> {
+    fn get_or_create_slot(self: &Rc<Self>, id: T::Id, index_hint: usize) -> Rc<ElementSlot<T>> {
+        let mut slots = self.slots.borrow_mut();
+        let map = slots
+            .get_or_insert_with(|| Box::new(BTreeMap::<T::Id, Weak<ElementSlot<T>>>::new()))
+            .downcast_mut::<BTreeMap<T::Id, Weak<ElementSlot<T>>>>()
+            .expect("slot table type matches StateListInner<T>");
+        if let Some(existing) = map.get(&id).and_then(Weak::upgrade) {
+            existing.index_hint.set(index_hint);
+            return existing;
+        }
+        let slot = Rc::new_cyclic(|weak| {
+            let origin =
+                Origin::capture::<ElementBinding<T>>(SignalIdentity::from_ptr(weak.as_ptr()));
+            ElementSlot {
+                list: Rc::clone(self),
+                id: id.clone(),
+                index_hint: Cell::new(index_hint),
+                detached: RefCell::new(None),
+                watchers: WatcherRegistry::with_origin(origin),
+                #[cfg(feature = "batch")]
+                dirty: RefCell::new(None),
+            }
+        });
+        map.insert(id, Rc::downgrade(&slot));
+        slot
+    }
+
+    fn binding_for_id(self: &Rc<Self>, id: T::Id, index_hint: usize) -> Binding<T> {
+        let slot = self.get_or_create_slot(id, index_hint);
+        Binding::from_field_binding(ElementBinding { slot })
+    }
+
+    fn detach_if_absent(&self, item: &T) {
+        if !self.has_slots() {
+            return;
+        }
+        let id = item.id();
+        let Some(slot) = self.live_slot(&id) else {
+            return;
+        };
+        let still_present = self.items.borrow().iter().any(|entry| entry.id() == id);
+        if !still_present {
+            *slot.detached.borrow_mut() = Some(DetachedItem::Owned(Rc::new(item.clone())));
+        }
+    }
+
+    fn detach_id_if_absent(&self, id: &T::Id, fallback: T) {
+        if !self.has_slots() {
+            return;
+        }
+        let Some(slot) = self.live_slot(id) else {
+            return;
+        };
+        let still_present = self.items.borrow().iter().any(|entry| entry.id() == *id);
+        if !still_present {
+            *slot.detached.borrow_mut() = Some(DetachedItem::Owned(Rc::new(fallback)));
+        }
+    }
+
+    fn notify_slot_at(&self, index: usize) {
+        if !self.has_slots() {
+            return;
+        }
+        let (id, snapshot) = {
+            let items = Rc::clone(&self.items.borrow());
+            let id = items[index].id();
+            (id, ElementSnapshot::Live { items, index })
+        };
+        if let Some(slot) = self.live_slot(&id) {
+            slot.index_hint.set(index);
+            slot.detached.borrow_mut().take();
+            slot.notify_snapshot(snapshot, FieldPath::ROOT);
+        }
+    }
+
+    fn on_inserted_range(&self, range: Range<usize>) {
+        if !self.has_slots() || range.is_empty() {
+            return;
+        }
+        let items = Rc::clone(&self.items.borrow());
+        for index in range {
+            let id = items[index].id();
+            if let Some(slot) = self.live_slot(&id) {
+                let was_detached = slot.detached.borrow_mut().take().is_some();
+                slot.index_hint.set(index);
+                if was_detached {
+                    slot.notify_snapshot(
+                        ElementSnapshot::Live {
+                            items: Rc::clone(&items),
+                            index,
+                        },
+                        FieldPath::ROOT,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Strips in-place content [`Edit::Update`] entries from a [`CollectionChange`],
+/// leaving only structural edits (`Remove`, `Insert`, `Move`).
+fn strip_updates(change: &CollectionChange) -> CollectionChange {
+    CollectionChange::from_edits(
+        change
+            .edits()
+            .iter()
+            .filter(|edit| !matches!(edit, Edit::Update(_)))
+            .cloned(),
+    )
+}
+
+/// Snapshot of a single element handed to per-element watchers without cloning
+/// `T` or sibling items.
+#[derive(Clone)]
+enum ElementSnapshot<T> {
+    Live { items: Rc<Vec<T>>, index: usize },
+    Detached(Rc<T>),
+}
+
+impl<T> ElementSnapshot<T> {
+    fn as_ref(&self) -> &T {
+        match self {
+            Self::Live { items, index } => &items[*index],
+            Self::Detached(value) => value,
+        }
+    }
+}
+
+/// Last known value retained by an [`ElementSlot`] after its item is removed
+/// from the backing [`StateList`] while a [`Binding<T>`] handle still exists.
+enum DetachedItem<T> {
+    Owned(Rc<T>),
+    Slice { items: Rc<Vec<T>>, index: usize },
+}
+
+impl<T> DetachedItem<T> {
+    fn to_snapshot(&self) -> ElementSnapshot<T> {
+        match self {
+            Self::Owned(value) => ElementSnapshot::Detached(Rc::clone(value)),
+            Self::Slice { items, index } => ElementSnapshot::Live {
+                items: Rc::clone(items),
+                index: *index,
+            },
+        }
+    }
+
+    fn make_mut(&mut self) -> &mut T
+    where
+        T: Clone,
+    {
+        if let Self::Slice { items, index } = self {
+            *self = Self::Owned(Rc::new(items[*index].clone()));
+        }
+        match self {
+            Self::Owned(value) => Rc::make_mut(value),
+            Self::Slice { .. } => unreachable!("converted to Owned above"),
+        }
+    }
+}
+
+type ElementWatcher<T> = dyn Fn(Context<ElementSnapshot<T>>, &ChangedFields);
+
+struct ElementSlot<T: Identifiable + 'static> {
+    list: Rc<StateListInner<T>>,
+    id: T::Id,
+    index_hint: Cell<usize>,
+    detached: RefCell<Option<DetachedItem<T>>>,
+    watchers: WatcherRegistry<ElementWatcher<T>>,
+    #[cfg(feature = "batch")]
+    dirty: RefCell<Option<ChangedFields>>,
+}
+
+impl<T: Identifiable + 'static> Drop for ElementSlot<T> {
+    fn drop(&mut self) {
+        if let Ok(mut slots) = self.list.slots.try_borrow_mut()
+            && let Some(map) = slots
+                .as_mut()
+                .and_then(|any| any.downcast_mut::<BTreeMap<T::Id, Weak<Self>>>())
+            && map
+                .get(&self.id)
+                .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            map.remove(&self.id);
+        }
+    }
+}
+
+impl<T: Identifiable + 'static> ElementSlot<T> {
+    fn locate(&self, items: &[T]) -> Option<usize> {
+        let hint = self.index_hint.get();
+        if items.get(hint).is_some_and(|item| item.id() == self.id) {
+            return Some(hint);
+        }
+        let pos = items.iter().position(|item| item.id() == self.id)?;
+        self.index_hint.set(pos);
+        Some(pos)
+    }
+
+    fn with_ref<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        let items = Rc::clone(&self.list.items.borrow());
+        if let Some(index) = self.locate(&items) {
+            #[cfg(debug_assertions)]
+            let _lending = NotifyingScope::enter(&self.list.notifying);
+            return f(&items[index]);
+        }
+        drop(items);
+        let snapshot = self
+            .detached
+            .borrow()
+            .as_ref()
+            .expect("detached element binding must retain its last value")
+            .to_snapshot();
+        f(snapshot.as_ref())
+    }
+}
+
+impl<T: Identifiable + Clone + 'static> ElementSlot<T> {
+    fn snapshot(&self) -> T {
+        let items = self.list.items.borrow();
+        if let Some(index) = self.locate(&items) {
+            return items[index].clone();
+        }
+        drop(items);
+        self.detached
+            .borrow()
+            .as_ref()
+            .expect("detached element binding must retain its last value")
+            .to_snapshot()
+            .as_ref()
+            .clone()
+    }
+
+    fn notify_snapshot(self: &Rc<Self>, snapshot: ElementSnapshot<T>, path: FieldPath) {
+        if self.watchers.is_empty() {
+            return;
+        }
+        #[cfg(feature = "batch")]
+        if crate::batch::is_open() {
+            self.mark_dirty(path);
+            return;
+        }
+        let changed = ChangedFields::from_path(path);
+        self.watchers.notify_with(
+            Context::new(snapshot, Metadata::new()),
+            move |watcher, ctx| watcher(ctx, &changed),
+        );
+    }
+
+    #[cfg(feature = "batch")]
+    fn mark_dirty(self: &Rc<Self>, path: FieldPath) {
+        let first = {
+            let mut slot = self.dirty.borrow_mut();
+            if let Some(changed) = slot.as_mut() {
+                changed.merge(path);
+                false
+            } else {
+                *slot = Some(ChangedFields::from_path(path));
+                true
+            }
+        };
+        if first {
+            let entry: Rc<Self> = Rc::clone(self);
+            crate::batch::pending_push(entry);
+        }
+    }
+
+    fn with_mut_at(self: &Rc<Self>, path: FieldPath, f: impl FnOnce(&mut T)) {
+        let list = StateList {
+            state: Rc::clone(&self.list),
+        };
+        let index = {
+            let items = self.list.items.borrow();
+            self.locate(&items)
+        };
+        if let Some(index) = index {
+            let mut f = Some(f);
+            let reidentified = list.edit(|items| {
+                let item = &mut items[index];
+                let before = item.id();
+                (f.take().expect("called once"))(item);
+                if before == item.id() {
+                    None
+                } else {
+                    Some(item.clone())
+                }
+            });
+            if let Some(fallback) = reidentified {
+                self.list.detach_id_if_absent(&self.id, fallback);
+                self.list.on_inserted_range(index..index + 1);
+                list.notify(StateList::<T>::reidentified(index));
+            } else {
+                let snapshot = ElementSnapshot::Live {
+                    items: Rc::clone(&self.list.items.borrow()),
+                    index,
+                };
+                list.notify(CollectionChange::updated(index..index + 1));
+                self.notify_snapshot(snapshot, path);
+            }
+        } else {
+            let snapshot = {
+                let mut detached = self.detached.borrow_mut();
+                let entry = detached
+                    .as_mut()
+                    .expect("detached element binding must retain its last value");
+                f(entry.make_mut());
+                entry.to_snapshot()
+            };
+            self.notify_snapshot(snapshot, path);
+        }
+    }
+
+    fn watch(&self, watcher: impl Fn(Context<T>) + 'static) -> BoxWatcherGuard {
+        let callback: Rc<ElementWatcher<T>> = Rc::new(
+            move |ctx: Context<ElementSnapshot<T>>, _changed: &ChangedFields| {
+                let (snapshot, metadata) = ctx.into_parts();
+                watcher(Context::new(snapshot.as_ref().clone(), metadata));
+            },
+        );
+        Box::new(self.watchers.insert_as_guard(callback))
+    }
+
+    fn watch_ref_at(&self, path: FieldPath, watcher: RefWatcher<T>) -> BoxWatcherGuard {
+        let callback: Rc<ElementWatcher<T>> = Rc::new(
+            move |ctx: Context<ElementSnapshot<T>>, changed: &ChangedFields| {
+                if !changed.overlaps(path.as_slice()) {
+                    return;
+                }
+                let (snapshot, metadata) = ctx.into_parts();
+                watcher(snapshot.as_ref(), metadata);
+            },
+        );
+        Box::new(self.watchers.insert_as_guard(callback))
+    }
+}
+
+#[cfg(feature = "batch")]
+impl<T: Identifiable + Clone + 'static> crate::batch::Flush for ElementSlot<T> {
+    fn unmark(&self) {
+        self.dirty.borrow_mut().take();
+    }
+
+    fn flush(&self) {
+        let Some(changed) = self.dirty.borrow_mut().take() else {
+            return;
+        };
+        if self.watchers.is_empty() {
+            return;
+        }
+        let snapshot = {
+            let items = Rc::clone(&self.list.items.borrow());
+            if let Some(index) = self.locate(&items) {
+                ElementSnapshot::Live { items, index }
+            } else if let Some(detached) = self.detached.borrow().as_ref() {
+                detached.to_snapshot()
+            } else {
+                return;
+            }
+        };
+        self.watchers.notify_with(
+            Context::new(snapshot, Metadata::new()),
+            move |watcher, ctx| watcher(ctx, &changed),
+        );
+    }
+}
+
+struct ElementBinding<T: Identifiable + 'static> {
+    slot: Rc<ElementSlot<T>>,
+}
+
+impl<T: Identifiable + 'static> Clone for ElementBinding<T> {
+    fn clone(&self) -> Self {
+        Self {
+            slot: Rc::clone(&self.slot),
+        }
+    }
+}
+
+impl<T: Identifiable + Clone + 'static> Signal for ElementBinding<T> {
+    type Output = T;
+    type Guard = BoxWatcherGuard;
+
+    fn snapshot(&self) -> Self::Output {
+        self.slot.snapshot()
+    }
+
+    fn with_ref<R>(&self, f: impl FnOnce(&Self::Output) -> R) -> R {
+        self.slot.with_ref(f)
+    }
+
+    fn identity(&self) -> Option<SignalIdentity> {
+        Some(SignalIdentity::from_rc(&self.slot))
+    }
+
+    fn watch(&self, watcher: impl Fn(Context<Self::Output>) + 'static) -> Self::Guard {
+        self.slot.watch(watcher)
+    }
+}
+
+impl<T: Identifiable + Clone + 'static> CustomBinding for ElementBinding<T> {
+    fn set(&self, value: Self::Output) {
+        self.slot.with_mut_at(FieldPath::ROOT, |slot| *slot = value);
+    }
+}
+
+impl<T: Identifiable + Clone + 'static> FieldBinding for ElementBinding<T> {
+    fn with_mut_field(&self, path: FieldPath, f: Mutate<'_, Self::Output>) {
+        self.slot.with_mut_at(path, f);
+    }
+
+    fn watch_ref_field(
+        &self,
+        path: FieldPath,
+        watcher: RefWatcher<Self::Output>,
+    ) -> BoxWatcherGuard {
+        self.slot.watch_ref_at(path, watcher)
+    }
+}
+
+/// A reactive collection view over a [`StateList<T>`] yielding one two-way
+/// [`Binding<T>`] per element, tracked by [`Identifiable::Id`].
+///
+/// Created by [`StateList::bindings`]. Writing through a yielded [`Binding<T>`]
+/// mutates the element in place and notifies only that element's watchers (and
+/// its projected fields) without emitting a structural update on
+/// `StateListBindings`. Structural edits on the backing [`StateList`] propagate
+/// through [`Collection::watch`] with stable item identities.
+pub struct StateListBindings<T> {
+    list: StateList<T>,
+}
+
+impl<T: fmt::Debug> fmt::Debug for StateListBindings<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("StateListBindings")
+            .field(&self.list)
+            .finish()
+    }
+}
+
+impl<T> Clone for StateListBindings<T> {
+    fn clone(&self) -> Self {
+        Self {
+            list: self.list.clone(),
+        }
+    }
+}
+
+impl<T: Identifiable + Clone + 'static> StateListBindings<T> {
+    /// Returns the number of elements in the backing list.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    /// Returns `true` if the backing list is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// Returns a two-way [`Binding<T>`] to the element at `index`, or `None` if
+    /// out of bounds.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<Binding<T>> {
+        let id = self.list.id(index)?;
+        Some(self.list.state.binding_for_id(id, index))
+    }
+
+    /// Returns the id of the element at `index`, or `None` if out of bounds.
+    #[must_use]
+    pub fn id(&self, index: usize) -> Option<T::Id> {
+        self.list.id(index)
+    }
+}
+
+/// Guard of a [`StateListBindings`] watcher; dropping it unregisters the
+/// watcher, and [`CollectionWatcherGuard::set_range`] moves its range.
+#[must_use]
+pub struct StateListBindingsGuard<T: 'static> {
+    inner: StateListGuard<T>,
+}
+
+impl<T> fmt::Debug for StateListBindingsGuard<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("StateListBindingsGuard")
+            .field(&self.inner)
+            .finish()
+    }
+}
+
+impl<T: 'static> WatcherGuard for StateListBindingsGuard<T> {}
+
+impl<T: 'static> CollectionWatcherGuard for StateListBindingsGuard<T> {
+    fn set_bounds(&self, start: Bound<usize>, end: Bound<usize>) {
+        self.inner.set_bounds(start, end);
+    }
+}
+
+impl<T: Identifiable + Clone + 'static> Collection for StateListBindings<T> {
+    type Item = Binding<T>;
+    type Id = T::Id;
+    type Guard = StateListBindingsGuard<T>;
+
+    fn get_item(&self, index: usize) -> Option<Binding<T>> {
+        Self::get(self, index)
+    }
+
+    fn count(&self) -> usize {
+        Self::len(self)
+    }
+
+    fn with_range<R>(
+        &self,
+        range: impl RangeBounds<usize>,
+        f: impl FnOnce(&[Binding<T>]) -> R,
+    ) -> R {
+        let bindings: Vec<Binding<T>> = {
+            let items = self.list.state.items.borrow();
+            let clamped = clamp_range(&range, items.len());
+            clamped
+                .map(|index| self.list.state.binding_for_id(items[index].id(), index))
+                .collect()
+        };
+        f(&bindings)
+    }
+
+    fn get_id(&self, index: usize) -> Option<T::Id> {
+        Self::id(self, index)
+    }
+
+    fn watch(
+        &self,
+        range: impl RangeBounds<usize>,
+        watcher: impl Fn(Context<&[Binding<T>]>, &CollectionChange) + 'static,
+    ) -> Self::Guard {
+        let range_cell = Rc::new(RangeCell::new(&range));
+        let state = Rc::clone(&self.list.state);
+        let watch_range = Rc::clone(&range_cell);
+        let callback: Rc<StateListWatcher<T>> = Rc::new(
+            move |context: Context<Rc<Vec<T>>>, change: &CollectionChange| {
+                let structural = strip_updates(change);
+                if structural.is_empty() {
+                    return;
+                }
+                let resolved = watch_range.resolve(context.value().len());
+                let bindings: Vec<Binding<T>> = resolved
+                    .map(|index| state.binding_for_id(context.value()[index].id(), index))
+                    .collect();
+                let (_items, metadata) = context.into_parts();
+                watcher(Context::new(&bindings, metadata), &structural);
+            },
+        );
+        #[cfg(feature = "batch")]
+        self.list.state.deliver_held_back();
+        StateListBindingsGuard {
+            inner: StateListGuard {
+                registration: self.list.state.watchers.insert_as_guard(callback),
+                range: range_cell,
+            },
         }
     }
 }
