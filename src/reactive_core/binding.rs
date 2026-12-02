@@ -20,10 +20,10 @@ use async_channel::{Sender, unbounded};
 use executor_core::{LocalExecutor, Task};
 use num_traits::Signed;
 
-use super::erased::{ContainerNode, ErasedBinding};
+use super::erased::{ContainerNode, ErasedBinding, FieldBinding, FieldPath, Mutate, RefWatcher};
 use crate::{
     Computed, Signal, SignalIdentity,
-    watcher::{BoxWatcherGuard, Context},
+    watcher::{BoxWatcherGuard, Context, Metadata},
 };
 
 pub use super::erased::Container;
@@ -223,22 +223,49 @@ impl<T: 'static> Binding<T> {
 
     /// Applies a function to mutably borrow the binding's value.
     ///
-    /// This is more efficient than `get_mut()` for container bindings as it avoids
-    /// unnecessary cloning. The function receives a mutable reference to the value
-    /// and any changes will notify watchers when the function completes.
+    /// This is more efficient than `get_mut()` for container and projected
+    /// bindings as it edits in place without unnecessary cloning. The function
+    /// receives a mutable reference to the value and any changes will notify
+    /// watchers when the function completes.
     pub fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R
     where
         T: Clone,
     {
-        if let Some(container) = self.0.as_container() {
-            // Container storage edits in place; a `with_ref` borrow still
-            // live on the value makes the edit copy-on-write.
-            container.with_mut(f)
-        } else {
-            // fallback for non-container bindings
-            let mut guard = self.get_mut();
-            f(&mut *guard)
-        }
+        self.0.with_mut_field(FieldPath::ROOT, f)
+    }
+
+    /// Creates a per-field lens binding into a field of `source`.
+    ///
+    /// Reading borrows from `source` through [`Signal::with_ref`] without
+    /// cloning sibling fields. Writing mutates the field in place and tags
+    /// notifications with `field` so watchers of sibling fields are skipped,
+    /// while whole-value writes to `source` still reach every field.
+    ///
+    /// `field` identifies the field within `T` (such as its declaration index
+    /// in a struct or tuple). Distinct fields of the same `T` must use
+    /// distinct indices.
+    #[track_caller]
+    pub fn field<Output, Get, GetMut>(
+        source: &Self,
+        field: usize,
+        get: Get,
+        get_mut: GetMut,
+    ) -> Binding<Output>
+    where
+        Output: Clone + 'static,
+        Get: 'static + Clone + Fn(&T) -> &Output,
+        GetMut: 'static + Clone + Fn(&mut T) -> &mut Output,
+    {
+        Binding(ErasedBinding::field_binding(FieldLens {
+            binding: source.clone(),
+            field,
+            get,
+            get_mut,
+            discriminator: SignalIdentity::call_site_discriminator::<(Get, GetMut, Output)>(
+                Location::caller(),
+            ),
+            _marker: PhantomData,
+        }))
     }
 
     /// Creates a bidirectional mapping between this binding and another type.
@@ -1043,6 +1070,111 @@ where
     /// Sets a new value by applying the setter to convert from output to input.
     fn set(&self, value: Output) {
         (self.setter)(&self.binding, value);
+    }
+}
+
+/// A per-field lens into a `Binding<Input>` that borrows on read, mutates in
+/// place on write, and filters notifications by field path.
+struct FieldLens<Input: 'static, Output, Get, GetMut> {
+    binding: Binding<Input>,
+    field: usize,
+    get: Get,
+    get_mut: GetMut,
+    discriminator: usize,
+    _marker: PhantomData<Output>,
+}
+
+impl<Input, Output, Get: Clone, GetMut: Clone> Clone for FieldLens<Input, Output, Get, GetMut> {
+    fn clone(&self) -> Self {
+        Self {
+            binding: self.binding.clone(),
+            field: self.field,
+            get: self.get.clone(),
+            get_mut: self.get_mut.clone(),
+            discriminator: self.discriminator,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<Input, Output, Get, GetMut> Signal for FieldLens<Input, Output, Get, GetMut>
+where
+    Input: 'static,
+    Output: Clone + 'static,
+    Get: 'static + Clone + Fn(&Input) -> &Output,
+    GetMut: 'static + Clone,
+{
+    type Output = Output;
+    type Guard = BoxWatcherGuard;
+
+    fn snapshot(&self) -> Self::Output {
+        self.binding.with_ref(|input| (self.get)(input).clone())
+    }
+
+    fn with_ref<R>(&self, f: impl FnOnce(&Self::Output) -> R) -> R {
+        self.binding.with_ref(|input| f((self.get)(input)))
+    }
+
+    fn identity(&self) -> Option<SignalIdentity> {
+        self.binding.identity().map(|identity| {
+            identity
+                .with_discriminator(self.discriminator)
+                .with_discriminator(self.field)
+        })
+    }
+
+    fn watch(&self, watcher: impl Fn(Context<Self::Output>) + 'static) -> Self::Guard {
+        let get = self.get.clone();
+        self.binding.0.watch_ref_field(
+            FieldPath::single(self.field),
+            Rc::new(move |input: &Input, metadata: Metadata| {
+                watcher(Context::new(get(input).clone(), metadata));
+            }),
+        )
+    }
+}
+
+impl<Input, Output, Get, GetMut> CustomBinding for FieldLens<Input, Output, Get, GetMut>
+where
+    Input: 'static,
+    Output: Clone + 'static,
+    Get: 'static + Clone + Fn(&Input) -> &Output,
+    GetMut: 'static + Clone + Fn(&mut Input) -> &mut Output,
+{
+    fn set(&self, value: Output) {
+        let get_mut = &self.get_mut;
+        self.binding
+            .0
+            .with_mut_field(FieldPath::single(self.field), |input| {
+                *get_mut(input) = value;
+            });
+    }
+}
+
+impl<Input, Output, Get, GetMut> FieldBinding for FieldLens<Input, Output, Get, GetMut>
+where
+    Input: 'static,
+    Output: Clone + 'static,
+    Get: 'static + Clone + Fn(&Input) -> &Output,
+    GetMut: 'static + Clone + Fn(&mut Input) -> &mut Output,
+{
+    fn with_mut_field(&self, path: FieldPath, f: Mutate<'_, Output>) {
+        let get_mut = &self.get_mut;
+        self.binding
+            .0
+            .with_mut_field(path.prepend(self.field), |input| {
+                f(get_mut(input));
+            });
+    }
+
+    fn watch_ref_field(&self, path: FieldPath, watcher: RefWatcher<Output>) -> BoxWatcherGuard {
+        let get = self.get.clone();
+        self.binding.0.watch_ref_field(
+            path.prepend(self.field),
+            Rc::new(move |input: &Input, metadata: Metadata| {
+                watcher(get(input), metadata);
+            }),
+        )
     }
 }
 

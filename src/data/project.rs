@@ -199,9 +199,9 @@ macro_rules! tuples {
 /// Internal macro for implementing the `Project` trait for tuples.
 ///
 /// This macro generates `Project` implementations for tuples by creating
-/// bidirectional bindings for each tuple element using `Binding::mapping`.
+/// per-field lens bindings for each tuple element using `Binding::field`.
 /// Each projected binding maintains reactivity with its corresponding
-/// field in the original tuple.
+/// field in the original tuple without cloning or notifying sibling elements.
 macro_rules! impl_project {
     ( $(($ty:ident, $idx:tt)),+ ) => {
         impl< $( $ty: 'static+Clone ),+ > Project for ( $( $ty ),+ ) {
@@ -210,18 +210,12 @@ macro_rules! impl_project {
             fn project(source: &Binding<Self>) -> Self::Projected {
                 (
                     $(
-                        {
-                            let source = source.clone();
-                            Binding::mapping(
-                                &source,
-                                |value| value.$idx,
-                                move |binding, value| {
-                                    binding.with_mut(|b| {
-                                        b.$idx = value;
-                                    });
-                                },
-                            )
-                        }
+                        Binding::field(
+                            source,
+                            $idx,
+                            |value| &value.$idx,
+                            |value| &mut value.$idx,
+                        )
                     ),+
                 )
             }
